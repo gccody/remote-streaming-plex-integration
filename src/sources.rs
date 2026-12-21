@@ -14,7 +14,8 @@ use url::Url;
 
 use crate::config::{HtmlSource, SourceConfig, StaticItem};
 use crate::http::{Headers, Http};
-use crate::naming::has_video_ext;
+use crate::naming::{Media, has_video_ext};
+use crate::resolve::Resolve;
 
 /// A stream URL found by a source, with the name it was listed under.
 #[derive(Debug, Clone)]
@@ -23,7 +24,47 @@ pub struct Discovered {
     pub name: String,
     /// Enclosing folder names, outermost first (for index crawls).
     pub parents: Vec<String>,
+    /// The stream, or (with `resolve`) a stable id for the item, such as its
+    /// page on the site.
     pub url: Url,
+    /// Set when the stream URL has to be looked up (and expires).
+    pub resolve: Option<Resolve>,
+    /// What the item is, when the source knows exactly (skips name parsing).
+    pub media: Option<Media>,
+}
+
+impl Discovered {
+    pub fn new(name: impl Into<String>, parents: Vec<String>, url: Url) -> Self {
+        Self {
+            name: name.into(),
+            parents,
+            url,
+            resolve: None,
+            media: None,
+        }
+    }
+
+    /// An item whose stream is looked up through `resolve`; `id` is a stable
+    /// URL for it (its page on the site).
+    pub fn resolved(media: Media, id: Url, resolve: Resolve) -> Self {
+        let name = match &media {
+            Media::Movie {
+                title,
+                year: Some(y),
+            } => format!("{title} ({y})"),
+            Media::Movie { title, year: None } => title.clone(),
+            Media::Episode {
+                show,
+                season,
+                episode,
+            } => format!("{show} S{season:02}E{episode:02}"),
+        };
+        Self {
+            resolve: Some(resolve),
+            media: Some(media),
+            ..Self::new(name, vec![], id)
+        }
+    }
 }
 
 pub async fn discover(http: &Http, source: &SourceConfig) -> Result<Vec<Discovered>> {
@@ -35,6 +76,7 @@ pub async fn discover(http: &Http, source: &SourceConfig) -> Result<Vec<Discover
             index(http, &parse_url(url)?, *max_depth, headers).await?
         }
         SourceConfig::Html { html, .. } => html_source(http, html, headers).await?,
+        SourceConfig::Site { .. } => crate::sites::discover(http, source).await?,
     };
     let mut seen = HashSet::new();
     found.retain(|d| seen.insert(d.url.clone()));
@@ -48,13 +90,7 @@ fn parse_url(s: &str) -> Result<Url> {
 fn static_items(items: &[StaticItem]) -> Result<Vec<Discovered>> {
     items
         .iter()
-        .map(|i| {
-            Ok(Discovered {
-                name: i.title.clone(),
-                parents: vec![],
-                url: parse_url(&i.url)?,
-            })
-        })
+        .map(|i| Ok(Discovered::new(i.title.clone(), vec![], parse_url(&i.url)?)))
         .collect()
 }
 
@@ -83,11 +119,7 @@ fn parse_m3u(text: &str, base: &Url) -> Vec<Discovered> {
             } else {
                 title
             };
-            out.push(Discovered {
-                name,
-                parents: group.into_iter().collect(),
-                url: u,
-            });
+            out.push(Discovered::new(name, group.into_iter().collect(), u));
         }
     }
     out
@@ -170,11 +202,7 @@ async fn index(
                     queue.push((u, p, depth + 1));
                 }
             } else if has_video_ext(u.path()) {
-                out.push(Discovered {
-                    name: file_name(&u),
-                    parents: parents.clone(),
-                    url: u,
-                });
+                out.push(Discovered::new(file_name(&u), parents.clone(), u));
             }
         }
     }
@@ -227,11 +255,7 @@ async fn html_source(http: &Http, cfg: &HtmlSource, headers: &Headers) -> Result
     if !cfg.follow {
         return Ok(items
             .into_iter()
-            .map(|(name, url)| Discovered {
-                name,
-                parents: vec![],
-                url,
-            })
+            .map(|(name, url)| Discovered::new(name, vec![], url))
             .collect());
     }
 
@@ -257,11 +281,7 @@ async fn html_source(http: &Http, cfg: &HtmlSource, headers: &Headers) -> Result
                 )
                 .await
                 {
-                    Ok(Some(url)) => Some(Discovered {
-                        name,
-                        parents: vec![],
-                        url,
-                    }),
+                    Ok(Some(url)) => Some(Discovered::new(name, vec![], url)),
                     Ok(None) => {
                         warn!("html: no media URL on {page}");
                         None

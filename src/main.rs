@@ -1,10 +1,14 @@
 mod catalog;
 mod config;
+mod fmp4;
 mod http;
 mod naming;
 mod plex;
 mod reader;
+mod resolve;
+mod sites;
 mod sources;
+mod store;
 mod vfs;
 
 use std::path::{Path, PathBuf};
@@ -63,9 +67,9 @@ async fn main() -> Result<()> {
 }
 
 async fn scrape(cfg: Config) -> Result<()> {
-    let http = http::Http::new(&cfg.http)?;
+    let http = http::Http::new(&cfg.http)?.with_index_dir(cfg.index_dir());
     let mut catalog = Catalog::new(&cfg, http)?;
-    catalog.refresh().await?;
+    catalog.refresh(|_| {}).await?;
     let files = catalog.files();
     for (path, f) in &files {
         println!("{:>10}  {}  <- {}", human(f.size), path.display(), f.url);
@@ -75,8 +79,8 @@ async fn scrape(cfg: Config) -> Result<()> {
 }
 
 async fn run(cfg: Config) -> Result<()> {
-    let http = http::Http::new(&cfg.http)?;
-    let reader = reader::Reader::new(http.client.clone(), &cfg.cache);
+    let http = http::Http::new(&cfg.http)?.with_index_dir(cfg.index_dir());
+    let reader = reader::Reader::new(http.clone(), &cfg.cache);
     let mut catalog = Catalog::new(&cfg, http.clone())?;
     let shared = vfs::Shared::new();
 
@@ -117,7 +121,22 @@ async fn run(cfg: Config) -> Result<()> {
     // start after us, or be restarting) until one goes through.
     let mut scan_pending = true;
     loop {
-        match catalog.refresh().await {
+        // A long refresh publishes what it has found every few minutes.
+        let progress = |files: Vec<_>| {
+            if shared.publish(&files) {
+                info!("{} files mounted so far", files.len());
+                if let Some(plex) = cfg.plex.clone() {
+                    let client = http.client.clone();
+                    let path = plex.path.clone().unwrap_or_else(|| cfg.mount_point.clone());
+                    tokio::spawn(async move {
+                        if let Err(e) = plex::scan(&client, &plex, &path).await {
+                            warn!("Plex scan: {e:#}");
+                        }
+                    });
+                }
+            }
+        };
+        match catalog.refresh(progress).await {
             Ok(()) => {
                 let files = catalog.files();
                 let changed = shared.publish(&files);
