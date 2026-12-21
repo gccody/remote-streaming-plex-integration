@@ -11,7 +11,8 @@ use regex::Regex;
 
 use crate::config::KindHint;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Media {
     Movie {
         title: String,
@@ -92,6 +93,25 @@ pub fn parse(name: &str, parents: &[String], hint: KindHint, show_override: Opti
     Media::Movie {
         title: clean(&stem),
         year: None,
+    }
+}
+
+impl Media {
+    /// A movie from a known title and year (cleaned for use in paths).
+    pub fn movie(title: &str, year: Option<u16>) -> Self {
+        Media::Movie {
+            title: clean(title),
+            year,
+        }
+    }
+
+    /// An episode of a known show (cleaned for use in paths).
+    pub fn episode(show: &str, season: u32, episode: u32) -> Self {
+        Media::Episode {
+            show: clean(show),
+            season,
+            episode,
+        }
     }
 }
 

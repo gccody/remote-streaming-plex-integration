@@ -385,13 +385,16 @@ mod tests {
     use super::*;
 
     fn entry(url: &str) -> Arc<FileEntry> {
-        Arc::new(FileEntry {
-            id: 0,
-            url: url::Url::parse(url).unwrap(),
-            size: 10,
-            headers: Default::default(),
-            mtime: UNIX_EPOCH + Duration::from_secs(1000),
-        })
+        let url = url::Url::parse(url).unwrap();
+        Arc::new(FileEntry::new(
+            0,
+            url.clone(),
+            10,
+            UNIX_EPOCH + Duration::from_secs(1000),
+            url,
+            Default::default(),
+            None,
+        ))
     }
 
     fn mtime(shared: &Shared, path: &str) -> SystemTime {

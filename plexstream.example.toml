@@ -10,11 +10,21 @@ allow_other = true
 # How often to re-scrape every source.
 refresh_interval_secs = 21600
 
+# A title is probed again (fresh link, size, index) only once its last check is
+# this many days old; refreshes in between only read the listings. 0 = probe
+# every title on every refresh.
+recheck_days = 7
+
+# Show a movie/episode listed by several sources (same TMDB id) only once.
+dedupe = true
+
 # state_dir = "/var/lib/plexstream"   # default: ~/.local/share/plexstream
 
 [http]
-# user_agent = "Mozilla/5.0 ..."
-probe_concurrency = 8
+# user_agent = "Mozilla/5.0 ..."   # default: a desktop Chrome UA (some providers require one)
+# max_video_height = 1080          # cap the HLS variant picked; 0 = best
+probe_concurrency = 8          # titles checked at once, per source
+per_host_concurrency = 16      # segment requests at once per host to start; adapts (up to 4x, halves on 403/429)
 
 [cache]
 chunk_size_mb = 4      # size of each ranged HTTP request
@@ -72,3 +82,16 @@ items = [
 # media_attr = "src"
 # media_regex = 'file:\s*"([^"]+)"'      # ...or by regex over the page source
 # follow_concurrency = 4
+
+# A streaming site from the AhoyList Movies & TV Shows directory
+# (https://ahoylist.net/movies-and-tv-shows). Preset ids are listed in
+# README.md under "Site presets", with what each one plays through and which
+# ones can't be used. `max_items` caps how many files (movies + episodes) are
+# probed per refresh (0 = no limit); `base` overrides the preset's home URL.
+# `max_show_episodes` skips shows with more episodes than that (0 = no limit).
+# [[sources]]
+# type = "site"
+# name = "cno"
+# preset = "cno"
+# max_items = 100
+# max_show_episodes = 300

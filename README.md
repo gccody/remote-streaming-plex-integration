@@ -19,10 +19,13 @@ scan, direct-play, transcode and seek these files like local media.
 
 | Module | Job |
 | --- | --- |
-| `sources.rs` | Scrapers: `static`, `m3u`, `index` (directory listings), `html` (CSS selectors + regex) |
-| `http.rs` | Probes each URL for its size and Range support (Plex must be able to seek) |
+| `sources.rs` | Scrapers: `static`, `m3u`, `index` (directory listings), `html` (CSS selectors + regex), `site` (AhoyList presets) |
+| `sites/` | Presets for the movies & TV sites listed on ahoylist.net: catalog readers per site |
+| `resolve.rs` | Turns a title into a playable stream through embed providers (and again when a signed URL expires) |
+| `http.rs` | Probes each URL for its size and Range support (Plex must be able to seek); expands HLS playlists |
 | `naming.rs` | Parses release-style names (`Show.S01E02.1080p`, `Movie (2001)`) into Plex paths |
 | `catalog.rs` | Runs sources, keeps each source's last good result in `catalog.json` |
+| `store.rs` | Content-addressed, zstd-compressed state files (indexes, segment lists) |
 | `reader.rs` | Chunked Range reader with an in-memory cache and read-ahead |
 | `vfs.rs` | The FUSE filesystem (stable inodes, async reads) |
 | `plex.rs` | Asks Plex to rescan the libraries inside the mount when files change |
@@ -30,6 +33,38 @@ scan, direct-play, transcode and seek these files like local media.
 A source that fails or suddenly returns nothing keeps its previous items, so a
 site outage doesn't make Plex empty its library. Restarts mount instantly from
 the saved catalog and refresh in the background.
+
+### Large catalogs
+
+Checking a title (finding its stream, reading every segment's size, building
+its index) takes a couple of seconds, so the catalog is built to do it rarely:
+
+- A title is probed again only when its last check is `recheck_days` old
+  (default 7); in between, refreshes reuse it and cost only the listing. An
+  expired link is looked up again when the file is read. A title whose re-check
+  fails is kept until its last good check is three `recheck_days` old.
+- With `dedupe` (default on), a movie or episode listed by several sources
+  (by TMDB id) is checked and shown once, by the first source to claim it; if
+  that check fails, the next source that lists it takes over.
+- A refresh that runs long saves and mounts what it has every 5 minutes (and
+  asks Plex to scan), so titles show up during a first pass of thousands, and
+  a restart resumes rather than starting over.
+- `catalog.json` holds about 0.6 KB per title. HLS segment lists live in
+  `<state_dir>/segments/` (10-40 KB per title) and fast-start indexes in
+  `<state_dir>/index/` (0.2-1.2 MB per fragmented-MP4 title), both
+  zstd-compressed, and are read only when a title is played.
+- Probing is limited per stream host, across all titles: a few titles at a
+  time, and `http.per_host_concurrency` segment requests to start with, which
+  grows while the host keeps up and halves when it answers 403/429/5xx
+  (hosts block bursts, then refuse everything for a while). Most HLS hosts
+  don't list segment sizes, so a title costs one request per segment: 400 to
+  6,000 of them. Playback never waits behind this.
+- `max_show_episodes` on a site source skips shows with more episodes than
+  that: TMDB's listings are full of daily soaps, talk and news shows with
+  thousands of episodes each.
+
+For a big library raise `max_items` (or set 0) on one or two sources rather
+than enabling many presets: most presets list the same TMDB titles.
 
 ## Docker (recommended)
 
@@ -118,15 +153,106 @@ variant to `SourceConfig` in `config.rs` and a function in `sources.rs` that
 returns `Vec<Discovered>` (a name + a direct URL). Naming, probing, caching and
 mounting are handled for you.
 
+### Site presets
+
+`type = "site"` selects one of the movies & TV sites from
+<https://ahoylist.net/movies-and-tv-shows> by preset id:
+
+```toml
+[[sources]]
+type = "site"
+name = "cno"
+preset = "cno"
+max_items = 100      # 0 = unlimited; default 100
+# max_show_episodes = 300   # skip longer shows (daily soaps, talk shows); 0 = no limit
+# base = "https://new-domain.example/"   # optional home-URL override
+```
+
+Most of these sites don't host files: they list titles by TMDB id and play
+them through third-party embed providers that hand out short-lived signed URLs.
+So a preset has two halves:
+
+- a **catalog reader** for the site (its JSON API, listing pages, sitemaps or
+  item pages), which yields TMDB ids or site-specific keys; and
+- a **resolver**: the shared embed providers in `resolve.rs` (the site's own
+  first), or the site's own backend.
+
+Streams are resolved when the catalog is scraped and resolved again when a
+signed URL stops working during playback (at most once a minute per file). A
+replacement stream must have exactly the same size, since Plex already knows
+the file; if none does, reads fail until the next refresh. Titles, years and
+episode lists for TMDB ids come from cno.to's open TMDB mirror.
+
+Shared providers, tried in this order after a site's own: `cno` (cno.to's HLS
+server, up to 4K), `mapple` (mapple.fun, proof-of-work sessions, 1080p HLS
+signed for about a year), `punkflix` (MKV remux or HLS), `vidrock` (AES-GCM
+wrapped HLS URLs), `vidrift` (HLS with TS segments disguised as images) and
+`braflix` (480p MP4). `cinemaos` (direct MKV/MP4 downloads) is used only by its
+own preset. A stream is rejected if it is a preview (HLS shorter than 60% of the
+TMDB runtime), an image or a separate-audio or encrypted HLS rendition, so the
+next provider gets a turn.
+
+| Preset | Catalog | Streams |
+| --- | --- | --- |
+| `cno` | browse API | cno |
+| `mapple` | its TMDB proxy | mapple |
+| `7movies`, `dacify`, `ramoflix` | discover API / WordPress API | vidrift first |
+| `primeshows`, `reelix` | TMDB proxy / listing pages | vidrock first |
+| `moviepire` | browse API | braflix, vidrock first |
+| `cinemaos` | its TMDB API | its download API first |
+| `movy`, `latestmovies`, `hokejatv`, `stellar`, `cinebytv`, `willowmovies`, `wmovies`, `hydrahd`, `vidplay`, `primewire`, `onionplay`, `hdtoday24` | the site's catalog | shared providers (the sites' own players need a browser) |
+| `fmoviess`, `soap2dayhd`, `123moviesfree`, `yesmovies` | the site's catalog | the shared ployan player backend (AES-GCM tokens), falling back to the providers |
+| `goojara` | movie and episode listings | Wootly / DoodStream direct MP4s |
+
+These presets are registered but refuse to run, with the reason in the error:
+
+- Cloudflare challenge: `doraby`, `popcornmovies`, `rivestream`, `nepu`,
+  `lemovie`, `ridomovie`
+- captcha or proof-of-work in the browser: `lookmovie2` (reCAPTCHA),
+  `azmovies` (Turnstile), `dulo` (Cap.js + Turnstile), `moviebite`
+- keys derived in WASM or obfuscated in-browser scrapers: `flixer`, `aether`
+- `pressplayz` (server-action catalog), `m4uhd` (IMDb-only, VM-obfuscated
+  players), `flickermini` (no catalog of its own), `officialmoviebox`
+  (region-locked), `shuttletv` (down)
+
+Sites move domains often; `base` points a preset at a new one. Adding a site is
+one entry in `PRESETS` in `sites/mod.rs`.
+
+The HTTP client sends a desktop Chrome user agent by default, since several
+providers reject anything else. `[http] max_video_height` caps the HLS variant
+picked (for example `1080`; 0 = the best).
+
+### HLS streams
+
+HTTPS `.m3u8` streams are supported by expanding the playlist into its media
+segments and exposing their concatenation as one seekable virtual `.ts` (or
+`.mp4` for fragmented-MP4) file; the container is detected from the segment
+bytes, not the URL, and segments with an image header in front of the
+MPEG-TS data are read past it. Variant playlists use the highest-bandwidth
+variant that keeps its audio in the same stream (and fits
+`max_video_height`); `EXT-X-BYTERANGE`/`EXT-X-MAP` are handled.
+
+Fragmented-MP4 HLS is served as a regular fast-start MP4. A fragmented file
+has no sample index, so a browser has to walk every fragment (one request
+each) before it can seek or even start; that took minutes for a 4K film.
+At probe time plexstream reads each fragment's `moof` header once, builds a
+full `moov` index from them, and serves `[ftyp][moov][mdat header]` from a
+small zstd-compressed file in `<state_dir>/index/`, followed by the original
+segments as the `mdat` payload. The index is as big as any MP4's (a 2.4-hour
+4K film's is 5.8 MB, 1.2 MB on disk) and is decompressed in memory when read. Nothing is re-encoded or downloaded ahead; players open and
+seek with one or two requests, like any MP4 on the web.
+Encrypted (AES-128/SAMPLE-AES) and DASH (`.mpd`) streams are not.
+
 Only point this at content you have the right to stream.
 
 ## Limits
 
-- Streams must be plain files served with HTTP Range support (MP4, MKV, WebM…).
-  HLS/DASH (`.m3u8`/`.mpd`) and live streams are rejected at probe time; they'd
-  need remuxing to become seekable files.
-- Signed URLs that expire between refreshes fail until the next refresh;
-  lower `refresh_interval_secs` for such sources.
+- Streams must be plain files served with HTTP Range support (MP4, MKV, WebM…)
+  or unencrypted HLS playlists (expanded into concatenated segments). DASH
+  (`.mpd`), encrypted HLS and live streams are rejected at probe time.
+- Signed URLs from `site` presets are renewed on failure, but only with a
+  stream of the same size; other sources' expiring URLs fail until the next
+  refresh, so lower `refresh_interval_secs` for them.
 - The chunk cache is memory only.
 
 ## Development

@@ -22,6 +22,15 @@ pub struct Config {
     /// Seconds between scrapes.
     #[serde(default = "default_refresh")]
     pub refresh_interval_secs: u64,
+    /// A title is probed again only when its last check is older than this
+    /// many days; in between it is served as saved (an expired link is looked
+    /// up again at playback). 0 = probe every title on every refresh.
+    #[serde(default = "default_recheck_days")]
+    pub recheck_days: u64,
+    /// Show a movie or episode (by TMDB id) once even when several sources
+    /// list it: the first source to claim it keeps it, the others skip it.
+    #[serde(default = "yes")]
+    pub dedupe: bool,
     #[serde(default)]
     pub http: HttpConfig,
     #[serde(default)]
@@ -44,6 +53,14 @@ pub struct HttpConfig {
     /// How many URLs are probed (size / range support) at once.
     #[serde(default = "default_probe_concurrency")]
     pub probe_concurrency: usize,
+    /// HLS segment requests in flight to one host while probing, across all
+    /// titles, to start with: it grows up to 4x while the host keeps up and
+    /// halves when it answers 403/429/5xx.
+    #[serde(default = "default_per_host_concurrency")]
+    pub per_host_concurrency: usize,
+    /// Pick HLS variants no taller than this (e.g. 1080). 0 = the best one.
+    #[serde(default)]
+    pub max_video_height: u32,
 }
 
 impl Default for HttpConfig {
@@ -53,6 +70,8 @@ impl Default for HttpConfig {
             connect_timeout_secs: default_connect_timeout(),
             read_timeout_secs: default_read_timeout(),
             probe_concurrency: default_probe_concurrency(),
+            per_host_concurrency: default_per_host_concurrency(),
+            max_video_height: 0,
         }
     }
 }
@@ -81,7 +100,7 @@ impl Default for CacheConfig {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlexConfig {
     /// e.g. `http://127.0.0.1:32400`
@@ -152,6 +171,24 @@ pub enum SourceConfig {
         #[serde(flatten)]
         html: Box<HtmlSource>,
     },
+    /// A site from the AhoyList Movies & TV Shows directory, by preset name.
+    Site {
+        #[serde(flatten)]
+        common: SourceCommon,
+        /// Site preset id (e.g. `cno`, `flixer`, `wmovies`). See `sites::PRESETS`.
+        preset: String,
+        /// Override the preset's home URL (handy when a site moves domain).
+        #[serde(default)]
+        base: Option<String>,
+        /// Stop after this many items (0 = no limit). Defaults to 100 so a
+        /// huge catalog doesn't turn one refresh into thousands of probes.
+        #[serde(default = "default_max_items")]
+        max_items: usize,
+        /// Skip shows with more episodes than this (daily soaps, talk and news
+        /// shows run to thousands). 0 = no limit.
+        #[serde(default)]
+        max_show_episodes: usize,
+    },
 }
 
 impl SourceConfig {
@@ -160,7 +197,8 @@ impl SourceConfig {
             Self::Static { common, .. }
             | Self::M3u { common, .. }
             | Self::Index { common, .. }
-            | Self::Html { common, .. } => common,
+            | Self::Html { common, .. }
+            | Self::Site { common, .. } => common,
         }
     }
 }
@@ -216,8 +254,12 @@ fn yes() -> bool {
 fn default_refresh() -> u64 {
     6 * 3600
 }
+fn default_recheck_days() -> u64 {
+    7
+}
+/// A desktop browser's User-Agent: many stream hosts reject anything else.
 fn default_ua() -> String {
-    concat!("plexstream/", env!("CARGO_PKG_VERSION")).to_string()
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".to_string()
 }
 fn default_connect_timeout() -> u64 {
     10
@@ -227,6 +269,9 @@ fn default_read_timeout() -> u64 {
 }
 fn default_probe_concurrency() -> usize {
     8
+}
+fn default_per_host_concurrency() -> usize {
+    16
 }
 fn default_chunk_mb() -> u64 {
     4
@@ -258,6 +303,9 @@ fn default_max_pages() -> u32 {
 fn default_follow_concurrency() -> usize {
     4
 }
+fn default_max_items() -> usize {
+    100
+}
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
@@ -281,8 +329,26 @@ impl Config {
             if !names.insert(&s.common().name) {
                 bail!("two sources are named {:?}", s.common().name);
             }
+            if let SourceConfig::Site { preset, .. } = s
+                && crate::sites::preset(preset).is_none()
+            {
+                bail!(
+                    "source {:?}: unknown site preset {preset:?}",
+                    s.common().name
+                );
+            }
         }
         Ok(())
+    }
+
+    /// Fast-start indexes (`*.mp4z`).
+    pub fn index_dir(&self) -> PathBuf {
+        self.state_dir().join("index")
+    }
+
+    /// Stored HLS segment lists (`*.segs`).
+    pub fn segments_dir(&self) -> PathBuf {
+        self.state_dir().join("segments")
     }
 
     pub fn state_dir(&self) -> PathBuf {
