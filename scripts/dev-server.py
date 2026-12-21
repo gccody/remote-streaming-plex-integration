@@ -4,7 +4,7 @@
 python3's built-in http.server ignores Range headers, which this project
 needs. Use this to serve local test videos:
 
-    python3 scripts/dev-server.py ./media 8000
+    python3 scripts/dev-server.py ./media 8000 [bind-address]
 """
 import os
 import re
@@ -60,6 +60,7 @@ class RangeHandler(SimpleHTTPRequestHandler):
 if __name__ == "__main__":
     root = sys.argv[1] if len(sys.argv) > 1 else "."
     port = int(sys.argv[2]) if len(sys.argv) > 2 else 8000
+    bind = sys.argv[3] if len(sys.argv) > 3 else "127.0.0.1"
     handler = partial(RangeHandler, directory=root)
-    print(f"serving {os.path.abspath(root)} on http://127.0.0.1:{port}/")
-    ThreadingHTTPServer(("127.0.0.1", port), handler).serve_forever()
+    print(f"serving {os.path.abspath(root)} on http://{bind}:{port}/", flush=True)
+    ThreadingHTTPServer((bind, port), handler).serve_forever()

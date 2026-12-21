@@ -89,6 +89,10 @@ pub struct PlexConfig {
     /// X-Plex-Token. Can also come from the `PLEX_TOKEN` environment variable.
     #[serde(default)]
     pub token: Option<String>,
+    /// Where Plex sees the mount, when that differs from `mount_point` (e.g.
+    /// Plex in another container). Libraries under this path get scanned.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
 }
 
 /// What a source's items are, when their names don't make it obvious.

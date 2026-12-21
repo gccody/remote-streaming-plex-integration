@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -45,6 +46,8 @@ pub struct Tree {
 struct Inodes {
     map: HashMap<(PathBuf, u64), u64>,
     next: u64,
+    /// Per directory inode: a hash of its entries and when they last changed.
+    dirs: HashMap<u64, (u64, SystemTime)>,
 }
 
 impl Inodes {
@@ -117,22 +120,21 @@ impl Shared {
                 {
                     children.insert(name.clone(), ino);
                 }
-                let node = nodes.entry(ino).or_insert_with(|| Node {
+                nodes.entry(ino).or_insert_with(|| Node {
                     parent,
-                    mtime: epoch,
+                    // Files: when the stream was first seen, so Plex doesn't
+                    // re-analyse them. Directories: set below.
+                    mtime: if is_file { entry.mtime } else { epoch },
                     kind: if is_file {
                         NodeKind::File(entry.clone())
                     } else {
                         NodeKind::Dir(BTreeMap::new())
                     },
                 });
-                node.mtime = node.mtime.max(entry.mtime);
                 parent = ino;
             }
         }
-        // Directories carry the newest mtime below them, so Plex's scanner notices new files.
-        let root_mtime = nodes.values().map(|n| n.mtime).max().unwrap_or(epoch);
-        nodes.get_mut(&ROOT).unwrap().mtime = root_mtime;
+        stamp_directories(&mut nodes, &mut inodes.dirs, SystemTime::now());
 
         let new = Arc::new(Tree {
             nodes,
@@ -142,6 +144,49 @@ impl Shared {
         let changed = file_set(&cur) != file_set(&new);
         *cur = new;
         changed
+    }
+}
+
+/// A directory's mtime is when its entries last changed (in this process),
+/// raised to the newest mtime of the directories inside it. Plex skips
+/// directories whose mtime predates its last scan, so a new file deep in the
+/// tree has to bump every directory above it.
+fn stamp_directories(
+    nodes: &mut HashMap<u64, Node>,
+    seen: &mut HashMap<u64, (u64, SystemTime)>,
+    now: SystemTime,
+) {
+    let mut dirs: Vec<(usize, u64)> = Vec::new();
+    for (&ino, node) in nodes.iter_mut() {
+        let NodeKind::Dir(children) = &node.kind else {
+            continue;
+        };
+        let mut h = DefaultHasher::new();
+        children.hash(&mut h);
+        let hash = h.finish();
+        let entry = seen.entry(ino).or_insert((hash, now));
+        if entry.0 != hash {
+            *entry = (hash, now);
+        }
+        node.mtime = entry.1;
+        dirs.push((0, ino));
+    }
+    seen.retain(|ino, _| nodes.contains_key(ino));
+    for d in &mut dirs {
+        let mut ino = d.1;
+        while ino != ROOT {
+            ino = nodes[&ino].parent;
+            d.0 += 1;
+        }
+    }
+    dirs.sort_unstable_by_key(|d| std::cmp::Reverse(d.0));
+    for (_, ino) in dirs {
+        if ino == ROOT {
+            continue;
+        }
+        let (parent, mtime) = (nodes[&ino].parent, nodes[&ino].mtime);
+        let p = nodes.get_mut(&parent).unwrap();
+        p.mtime = p.mtime.max(mtime);
     }
 }
 
@@ -332,5 +377,78 @@ impl Filesystem for Vfs {
         let bsize = 4096u32;
         let blocks = tree.total_bytes.div_ceil(u64::from(bsize));
         reply.statfs(blocks, 0, 0, tree.nodes.len() as u64, 0, bsize, 255, bsize);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(url: &str) -> Arc<FileEntry> {
+        Arc::new(FileEntry {
+            id: 0,
+            url: url::Url::parse(url).unwrap(),
+            size: 10,
+            headers: Default::default(),
+            mtime: UNIX_EPOCH + Duration::from_secs(1000),
+        })
+    }
+
+    fn mtime(shared: &Shared, path: &str) -> SystemTime {
+        let tree = shared.tree();
+        let mut ino = ROOT;
+        for name in Path::new(path).components() {
+            let NodeKind::Dir(c) = &tree.nodes[&ino].kind else {
+                panic!()
+            };
+            ino = c[name.as_os_str()];
+        }
+        tree.nodes[&ino].mtime
+    }
+
+    #[test]
+    fn directory_mtimes_follow_changes() {
+        let shared = Shared::new();
+        let a = (
+            PathBuf::from("TV/Show/Season 01/a.mkv"),
+            entry("http://x/a"),
+        );
+        let m = (PathBuf::from("Movies/M/m.mp4"), entry("http://x/m"));
+        assert!(shared.publish(&[a.clone(), m.clone()]));
+        let t0 = mtime(&shared, "TV/Show/Season 01");
+        assert!(t0 > UNIX_EPOCH + Duration::from_secs(1000));
+        assert_eq!(
+            mtime(&shared, "TV/Show/Season 01/a.mkv"),
+            UNIX_EPOCH + Duration::from_secs(1000)
+        );
+
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(!shared.publish(&[a.clone(), m.clone()]));
+        assert_eq!(
+            mtime(&shared, "TV/Show/Season 01"),
+            t0,
+            "unchanged dirs keep their mtime"
+        );
+
+        std::thread::sleep(Duration::from_millis(5));
+        let b = (
+            PathBuf::from("TV/Show/Season 01/b.mkv"),
+            entry("http://x/b"),
+        );
+        assert!(shared.publish(&[a, b, m]));
+        let t1 = mtime(&shared, "TV/Show/Season 01");
+        assert!(t1 > t0);
+        for dir in ["TV/Show", "TV", ""] {
+            assert_eq!(
+                mtime(&shared, dir),
+                t1,
+                "{dir:?} is bumped by a change below it"
+            );
+        }
+        assert_eq!(
+            mtime(&shared, "Movies/M"),
+            t0,
+            "unrelated dirs keep their mtime"
+        );
     }
 }

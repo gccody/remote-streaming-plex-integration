@@ -25,6 +25,7 @@ readahead_chunks = 2   # chunks fetched ahead of a sequential reader
 # [plex]
 # url = "http://127.0.0.1:32400"
 # token = "..."        # or set PLEX_TOKEN
+# path = "/media/plexstream"   # where Plex sees the mount, if not mount_point
 
 # ---------------------------------------------------------------- sources
 # Every source has: name, optional kind ("auto" | "movie" | "show"),

@@ -1,0 +1,25 @@
+# Config for the container. Mount your own over /config/plexstream.toml.
+# Keep mount_point and state_dir as they are: docker-compose.yml maps them.
+# The mount sits in a subfolder of the bound /mnt/plexstream on purpose (see
+# docker-compose.yml).
+
+mount_point = "/mnt/plexstream/library"
+state_dir = "/data"
+allow_other = true          # the container runs as root, so no fuse.conf change is needed
+refresh_interval_secs = 21600
+
+[cache]
+chunk_size_mb = 4
+max_memory_mb = 512
+readahead_chunks = 2
+
+# Plex URL as seen from this container. The token can come from PLEX_TOKEN
+# (https://support.plex.tv/articles/204059436).
+# [plex]
+# url = "http://plex:32400"
+
+# Add your sources here; see plexstream.example.toml for every source type.
+# [[sources]]
+# type = "index"
+# name = "my-seedbox"
+# url = "https://seedbox.example.com/files/"

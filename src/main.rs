@@ -25,8 +25,14 @@ use crate::config::Config;
     about = "Scrape web streams and mount them as a Plex-ready virtual filesystem"
 )]
 struct Cli {
-    /// Path to the TOML config.
-    #[arg(short, long, default_value = "plexstream.toml", global = true)]
+    /// Path to the TOML config (or set PLEXSTREAM_CONFIG).
+    #[arg(
+        short,
+        long,
+        env = "PLEXSTREAM_CONFIG",
+        default_value = "plexstream.toml",
+        global = true
+    )]
     config: PathBuf,
     #[command(subcommand)]
     command: Command,
@@ -107,6 +113,9 @@ async fn run(cfg: Config) -> Result<()> {
 
     let mut sigterm = signal(SignalKind::terminate())?;
     let interval = Duration::from_secs(cfg.refresh_interval_secs.max(60));
+    // Scan once at startup, and keep retrying a scan that failed (Plex may
+    // start after us, or be restarting) until one goes through.
+    let mut scan_pending = true;
     loop {
         match catalog.refresh().await {
             Ok(()) => {
@@ -117,14 +126,21 @@ async fn run(cfg: Config) -> Result<()> {
                     files.len(),
                     if changed { " (changed)" } else { "" }
                 );
-                if changed
-                    && let Some(plex) = &cfg.plex
-                    && let Err(e) = plex::scan(&http.client, plex, &cfg.mount_point).await
-                {
-                    warn!("Plex scan: {e:#}");
-                }
+                scan_pending |= changed;
             }
             Err(e) => error!("refresh failed: {e:#}"),
+        }
+        if scan_pending && let Some(plex) = &cfg.plex {
+            match plex::scan(
+                &http.client,
+                plex,
+                plex.path.as_ref().unwrap_or(&cfg.mount_point),
+            )
+            .await
+            {
+                Ok(()) => scan_pending = false,
+                Err(e) => warn!("Plex scan (will retry next refresh): {e:#}"),
+            }
         }
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}

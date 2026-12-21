@@ -2,3 +2,6 @@
 
 # local config (may hold tokens)
 /plexstream.toml
+
+# docker compose local config
+/.env

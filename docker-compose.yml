@@ -1,0 +1,54 @@
+# plexstream + Plex Media Server. Linux hosts only: the FUSE mount made inside
+# the plexstream container reaches the host (and Plex) through mount
+# propagation, which Docker Desktop on macOS/Windows does not support.
+#
+#   cp docker/plexstream.toml plexstream.toml   # add your sources
+#   PLEX_CLAIM=claim-xxxx docker compose up -d  # claim token: https://plex.tv/claim
+#
+# In Plex, add libraries on /mnt/plexstream/library/Movies and
+# /mnt/plexstream/library/TV Shows.
+#
+# Both containers bind the *folder* /mnt/plexstream and plexstream mounts the
+# library inside it, at /mnt/plexstream/library. Binding the FUSE mount itself
+# would leave Plex holding a dead mount whenever plexstream restarts.
+
+services:
+  plexstream:
+    image: ghcr.io/gccody/remote-streaming-plex-integration:latest
+    build: .
+    restart: unless-stopped
+    devices:
+      - /dev/fuse
+    cap_add:
+      - SYS_ADMIN
+    security_opt:
+      - apparmor:unconfined
+    environment:
+      - PLEX_TOKEN=${PLEX_TOKEN:-}
+    volumes:
+      - ./plexstream.toml:/config/plexstream.toml:ro
+      - plexstream-data:/data
+      # rshared sends the mount made inside this folder back out to the host.
+      - ${PLEXSTREAM_DIR:-/mnt/plexstream}:/mnt/plexstream:rshared
+
+  plex:
+    image: plexinc/pms-docker:latest
+    restart: unless-stopped
+    depends_on:
+      plexstream:
+        condition: service_healthy
+    ports:
+      - "32400:32400"
+    environment:
+      - PLEX_CLAIM=${PLEX_CLAIM:-}
+      - TZ=${TZ:-Etc/UTC}
+    volumes:
+      - plex-config:/config
+      - plex-transcode:/transcode
+      # rslave: Plex sees plexstream's mount appear, go and come back.
+      - ${PLEXSTREAM_DIR:-/mnt/plexstream}:/mnt/plexstream:rslave
+
+volumes:
+  plexstream-data:
+  plex-config:
+  plex-transcode:

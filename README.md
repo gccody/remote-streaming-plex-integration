@@ -31,7 +31,35 @@ A source that fails or suddenly returns nothing keeps its previous items, so a
 site outage doesn't make Plex empty its library. Restarts mount instantly from
 the saved catalog and refresh in the background.
 
-## Setup
+## Docker (recommended)
+
+Runs plexstream and Plex Media Server side by side. **Linux hosts only**: the
+mount gets from the plexstream container to the host and into Plex through
+mount propagation, which Docker Desktop on macOS/Windows doesn't support.
+
+```sh
+sudo mkdir -p /mnt/plexstream
+cp docker/plexstream.toml plexstream.toml    # add your [[sources]]
+PLEX_CLAIM=claim-xxxx docker compose up -d   # claim token: https://plex.tv/claim
+```
+
+Then, in Plex, add a **Movies** library on `/mnt/plexstream/library/Movies` and
+a **TV Shows** library on `/mnt/plexstream/library/TV Shows`. To have new items
+trigger a scan, uncomment `[plex]` in `plexstream.toml` and set `PLEX_TOKEN`
+(see [finding your token](https://support.plex.tv/articles/204059436)).
+
+Already running Plex elsewhere? Run only the `plexstream` service and give Plex
+`/mnt/plexstream` (bind it with `:rslave` if Plex is in Docker).
+
+The container needs `/dev/fuse`, `SYS_ADMIN` and `apparmor:unconfined` to
+mount; `docker-compose.yml` sets them. Both containers bind the folder
+`/mnt/plexstream` and the library is mounted inside it: binding the FUSE mount
+itself would leave Plex with a dead mount whenever plexstream restarts.
+
+The image is published to `ghcr.io/gccody/remote-streaming-plex-integration`
+on every push to `main`; `docker compose build` builds it locally instead.
+
+## Without Docker
 
 ```sh
 cargo build --release
@@ -49,13 +77,17 @@ Logging: `RUST_LOG=plexstream=debug`.
 2. Add a **Movies** library on `<mount_point>/Movies` and a **TV Shows** library
    on `<mount_point>/TV Shows`.
 3. Optional: set `[plex] url` and a token (or `PLEX_TOKEN`) so new items trigger a scan.
+   If Plex sees the mount under another path, set `[plex] path` to that path.
 4. Every byte Plex reads is fetched from the remote server, so in
    *Settings → Library* turn off **video preview thumbnails**, **intro/credit
    detection** and **extensive media analysis** for these libraries, or Plex
    will pull whole files in the background.
+5. Turn off **Empty trash automatically after every scan** (*Settings →
+   Library*), so a scan that runs while plexstream is down doesn't delete
+   your library's metadata.
 
-If Plex runs in Docker, bind-mount the mount point with `:rslave` propagation
-(or start the container after `plexstream`).
+If Plex runs in Docker, bind the folder that *contains* the mount point with
+`:rslave` propagation (see the Docker section for why).
 
 ### Running as a service
 
