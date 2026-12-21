@@ -651,25 +651,15 @@ impl Catalog {
                 (Some(o.url), o.headers, o.probe)
             }
         };
-        let (segments_file, index_file) = if p.segments.is_empty() {
-            (None, None)
-        } else {
-            tracing::debug!(
+        if !p.segments.is_empty() {
+            debug!(
                 "{}: HLS stream, {} segments, {} bytes",
                 d.name,
                 p.segments.len(),
                 p.size
             );
-            let index_file = p
-                .segments
-                .first()
-                .filter(|s| s.url.scheme() == "file")
-                .and_then(|s| s.url.to_file_path().ok())
-                .and_then(|p| file_name(&p));
-            let list = serde_json::to_vec(&p.segments)?;
-            let path = store::put_async(self.segments_dir.clone(), SEGMENTS_EXT, list).await?;
-            (file_name(&path), index_file)
-        };
+        }
+        let (segments_file, index_file) = store_segments(&self.segments_dir, &p).await?;
         Ok(Item {
             name: d.name.clone(),
             parents: d.parents.clone(),
@@ -706,8 +696,7 @@ impl Catalog {
         let items = || self.state.sources.values().flatten();
         let indexes: HashSet<&str> = items().filter_map(|i| i.index_file.as_deref()).collect();
         let lists: HashSet<&str> = items().filter_map(|i| i.segments_file.as_deref()).collect();
-        prune_dir(&self.index_dir, &[INDEX_EXT, "mp4h"], &indexes);
-        prune_dir(&self.segments_dir, &[SEGMENTS_EXT], &lists);
+        prune_stored(&self.segments_dir, &self.index_dir, &lists, &indexes);
     }
 
     /// The files to show, as paths relative to the mount root.
@@ -782,6 +771,38 @@ impl Catalog {
     }
 }
 
+/// Store a probed HLS stream's segment list in `segments_dir`. Returns the
+/// names of the segment file and of the fast-start index it starts with
+/// (both `None` for a plain single-URL stream).
+pub async fn store_segments(
+    segments_dir: &Path,
+    p: &Probe,
+) -> Result<(Option<String>, Option<String>)> {
+    if p.segments.is_empty() {
+        return Ok((None, None));
+    }
+    let index_file = p
+        .segments
+        .first()
+        .filter(|s| s.url.scheme() == "file")
+        .and_then(|s| s.url.to_file_path().ok())
+        .and_then(|p| file_name(&p));
+    let list = serde_json::to_vec(&p.segments)?;
+    let path = store::put_async(segments_dir.to_path_buf(), SEGMENTS_EXT, list).await?;
+    Ok((file_name(&path), index_file))
+}
+
+/// Delete stored segment lists and indexes other than `lists` and `indexes`.
+pub fn prune_stored(
+    segments_dir: &Path,
+    index_dir: &Path,
+    lists: &HashSet<&str>,
+    indexes: &HashSet<&str>,
+) {
+    prune_dir(index_dir, &[INDEX_EXT, "mp4h"], indexes);
+    prune_dir(segments_dir, &[SEGMENTS_EXT], lists);
+}
+
 /// Move an item's inline segment list to a segment file, compressing an
 /// uncompressed index it starts with on the way.
 fn move_segments(item: &mut Item, index_dir: &Path, segments_dir: &Path) -> Result<()> {
@@ -837,13 +858,13 @@ fn file_name(path: &Path) -> Option<String> {
     path.file_name()?.to_str().map(str::to_owned)
 }
 
-fn unix_now() -> u64 {
+pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
-fn hash(s: &str) -> u64 {
+pub fn hash(s: &str) -> u64 {
     let mut h = DefaultHasher::new();
     s.hash(&mut h);
     h.finish()

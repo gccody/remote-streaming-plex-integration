@@ -37,6 +37,20 @@ readahead_chunks = 2   # chunks fetched ahead of a sequential reader
 # token = "..."        # or set PLEX_TOKEN
 # path = "/media/plexstream"   # where Plex sees the mount, if not mount_point
 
+# Optional: Sonarr / Radarr integration (see README "Sonarr and Radarr").
+# plexstream serves a Newznab indexer and a SABnzbd download client at
+# http://<listen>/api; grabbed titles are mounted under <mount_point>/arr/
+# and "downloaded" as symlinks into complete_dir.
+# [arr]
+# listen = "0.0.0.0:8687"
+# api_key = "pick-a-long-random-string"   # or set PLEXSTREAM_API_KEY
+# complete_dir = "/srv/downloads/plexstream"
+# mount_path = "/mnt/plexstream"          # where Sonarr/Radarr/Plex see mount_point, if elsewhere
+# quality = "1080p.WEB-DL"                # quality/source in release names
+# mb_per_minute = 20                      # release size estimate per minute of running time
+# check_availability = true               # offer a title only when a provider has it
+# library_dirs = ["/srv/media/tv", "/srv/media/movies"]   # drop grabs nothing here links to
+
 # ---------------------------------------------------------------- sources
 # Every source has: name, optional kind ("auto" | "movie" | "show"),
 # optional show = "Name" (force all items into one show), optional

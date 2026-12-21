@@ -25,6 +25,7 @@ services:
       - apparmor:unconfined
     environment:
       - PLEX_TOKEN=${PLEX_TOKEN:-}
+      - PLEXSTREAM_API_KEY=${PLEXSTREAM_API_KEY:-}
     volumes:
       - ./plexstream.toml:/config/plexstream.toml:ro
       - plexstream-data:/data

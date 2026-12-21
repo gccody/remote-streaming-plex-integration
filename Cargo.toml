@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 aes-gcm = "0.10"
 anyhow = "1.0.105"
+axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.22"
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive", "env"] }

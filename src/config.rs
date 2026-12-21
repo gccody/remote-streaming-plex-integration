@@ -37,8 +37,56 @@ pub struct Config {
     pub cache: CacheConfig,
     #[serde(default)]
     pub plex: Option<PlexConfig>,
+    /// Sonarr / Radarr integration: an indexer and a download client that
+    /// "download" titles as links into the mount.
+    #[serde(default)]
+    pub arr: Option<ArrConfig>,
     #[serde(default)]
     pub sources: Vec<SourceConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArrConfig {
+    /// Address of the indexer / download client API (`host:port`).
+    #[serde(default = "default_arr_listen")]
+    pub listen: String,
+    /// Key Sonarr and Radarr must send. Can also come from the
+    /// `PLEXSTREAM_API_KEY` environment variable.
+    #[serde(default)]
+    pub api_key: Option<String>,
+    /// Where finished "downloads" (symlinks into the mount) are put, one
+    /// folder per category. Sonarr and Radarr import from here.
+    pub complete_dir: PathBuf,
+    /// Where Sonarr, Radarr and Plex see `mount_point`, when that differs
+    /// (containers). The links point there.
+    #[serde(default)]
+    pub mount_path: Option<PathBuf>,
+    /// Quality and source in release names, which is what Sonarr and Radarr
+    /// file the result under (e.g. `1080p.WEB-DL`, `720p.WEBRip`).
+    #[serde(default = "default_arr_quality")]
+    pub quality: String,
+    /// Size given for a release, per minute of running time, in MB (the
+    /// real size is only known once the stream is probed).
+    #[serde(default = "default_mb_per_minute")]
+    pub mb_per_minute: u64,
+    /// Offer a title only when a provider has a stream for it.
+    #[serde(default = "yes")]
+    pub check_availability: bool,
+    /// Sonarr's and Radarr's root folders. When set, a grabbed title that no
+    /// link in these folders points to any more (deleted or replaced there)
+    /// is dropped from the mount.
+    #[serde(default)]
+    pub library_dirs: Vec<PathBuf>,
+}
+
+impl ArrConfig {
+    pub fn api_key(&self) -> Option<String> {
+        self.api_key
+            .clone()
+            .or_else(|| std::env::var("PLEXSTREAM_API_KEY").ok())
+            .filter(|k| !k.is_empty())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -306,6 +354,15 @@ fn default_follow_concurrency() -> usize {
 fn default_max_items() -> usize {
     100
 }
+fn default_arr_listen() -> String {
+    "0.0.0.0:8687".into()
+}
+fn default_arr_quality() -> String {
+    "1080p.WEB-DL".into()
+}
+fn default_mb_per_minute() -> u64 {
+    20
+}
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
@@ -323,6 +380,17 @@ impl Config {
         }
         if self.cache.chunk_size_mb == 0 {
             bail!("cache.chunk_size_mb must be at least 1");
+        }
+        if let Some(arr) = &self.arr {
+            if arr.api_key().is_none() {
+                bail!("[arr] needs api_key (or PLEXSTREAM_API_KEY)");
+            }
+            if !arr.complete_dir.is_absolute() {
+                bail!("arr.complete_dir must be an absolute path");
+            }
+            if arr.mount_path.as_ref().is_some_and(|p| !p.is_absolute()) {
+                bail!("arr.mount_path must be an absolute path");
+            }
         }
         let mut names = std::collections::HashSet::new();
         for s in &self.sources {
