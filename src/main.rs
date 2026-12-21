@@ -1,0 +1,163 @@
+mod catalog;
+mod config;
+mod http;
+mod naming;
+mod plex;
+mod reader;
+mod sources;
+mod vfs;
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use fuser::{MountOption, SessionACL};
+use tokio::signal::unix::{SignalKind, signal};
+use tracing::{error, info, warn};
+
+use crate::catalog::Catalog;
+use crate::config::Config;
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Scrape web streams and mount them as a Plex-ready virtual filesystem"
+)]
+struct Cli {
+    /// Path to the TOML config.
+    #[arg(short, long, default_value = "plexstream.toml", global = true)]
+    config: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Mount the filesystem and keep it up to date.
+    Run,
+    /// Scrape every source once and print the files that would be mounted.
+    Scrape,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "plexstream=info".into()),
+        )
+        .init();
+    let cli = Cli::parse();
+    let cfg = Config::load(&cli.config)?;
+    match cli.command {
+        Command::Run => run(cfg).await,
+        Command::Scrape => scrape(cfg).await,
+    }
+}
+
+async fn scrape(cfg: Config) -> Result<()> {
+    let http = http::Http::new(&cfg.http)?;
+    let mut catalog = Catalog::new(&cfg, http)?;
+    catalog.refresh().await?;
+    let files = catalog.files();
+    for (path, f) in &files {
+        println!("{:>10}  {}  <- {}", human(f.size), path.display(), f.url);
+    }
+    println!("{} files", files.len());
+    Ok(())
+}
+
+async fn run(cfg: Config) -> Result<()> {
+    let http = http::Http::new(&cfg.http)?;
+    let reader = reader::Reader::new(http.client.clone(), &cfg.cache);
+    let mut catalog = Catalog::new(&cfg, http.clone())?;
+    let shared = vfs::Shared::new();
+
+    // Mount straight away with what the last run found; refresh afterwards.
+    let initial = catalog.files();
+    shared.publish(&initial);
+    info!("{} files from the saved catalog", initial.len());
+
+    prepare_mount_point(&cfg.mount_point)?;
+    let mut opts = fuser::Config::default();
+    opts.mount_options = vec![
+        MountOption::FSName("plexstream".into()),
+        MountOption::Subtype("plexstream".into()),
+        MountOption::RO,
+        MountOption::NoExec,
+        MountOption::NoSuid,
+        MountOption::DefaultPermissions,
+    ];
+    opts.acl = if cfg.allow_other {
+        SessionACL::All
+    } else {
+        SessionACL::Owner
+    };
+    let fs = vfs::Vfs::new(shared.clone(), reader, tokio::runtime::Handle::current());
+    let session = fuser::spawn_mount(fs, &cfg.mount_point, &opts).with_context(|| {
+        let hint = if cfg.allow_other {
+            " (allow_other needs `user_allow_other` in /etc/fuse.conf)"
+        } else {
+            ""
+        };
+        format!("mounting {}{hint}", cfg.mount_point.display())
+    })?;
+    info!("mounted at {}", cfg.mount_point.display());
+
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let interval = Duration::from_secs(cfg.refresh_interval_secs.max(60));
+    loop {
+        match catalog.refresh().await {
+            Ok(()) => {
+                let files = catalog.files();
+                let changed = shared.publish(&files);
+                info!(
+                    "{} files mounted{}",
+                    files.len(),
+                    if changed { " (changed)" } else { "" }
+                );
+                if changed
+                    && let Some(plex) = &cfg.plex
+                    && let Err(e) = plex::scan(&http.client, plex, &cfg.mount_point).await
+                {
+                    warn!("Plex scan: {e:#}");
+                }
+            }
+            Err(e) => error!("refresh failed: {e:#}"),
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = tokio::signal::ctrl_c() => break,
+            _ = sigterm.recv() => break,
+        }
+    }
+    info!("unmounting");
+    drop(session);
+    Ok(())
+}
+
+/// Create the mount point, and clear a mount left behind by a crashed run.
+fn prepare_mount_point(path: &Path) -> Result<()> {
+    if let Err(e) = std::fs::metadata(path)
+        && e.raw_os_error() == Some(libc::ENOTCONN)
+    {
+        warn!("clearing stale mount at {}", path.display());
+        std::process::Command::new("fusermount3")
+            .arg("-uz")
+            .arg(path)
+            .status()?;
+    }
+    std::fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))
+}
+
+fn human(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    format!("{v:.1} {}", UNITS[u])
+}

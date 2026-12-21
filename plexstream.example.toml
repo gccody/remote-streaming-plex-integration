@@ -1,0 +1,73 @@
+# Copy to plexstream.toml and edit.  Run:  plexstream -c plexstream.toml run
+
+# Point Plex libraries at <mount_point>/Movies and <mount_point>/TV Shows.
+mount_point = "/mnt/plexstream"
+
+# Plex Media Server runs as its own user, so the mount must allow other users.
+# Needs `user_allow_other` uncommented in /etc/fuse.conf.
+allow_other = true
+
+# How often to re-scrape every source.
+refresh_interval_secs = 21600
+
+# state_dir = "/var/lib/plexstream"   # default: ~/.local/share/plexstream
+
+[http]
+# user_agent = "Mozilla/5.0 ..."
+probe_concurrency = 8
+
+[cache]
+chunk_size_mb = 4      # size of each ranged HTTP request
+max_memory_mb = 512    # in-memory chunk cache
+readahead_chunks = 2   # chunks fetched ahead of a sequential reader
+
+# Optional: ask Plex to rescan libraries inside mount_point when files change.
+# [plex]
+# url = "http://127.0.0.1:32400"
+# token = "..."        # or set PLEX_TOKEN
+
+# ---------------------------------------------------------------- sources
+# Every source has: name, optional kind ("auto" | "movie" | "show"),
+# optional show = "Name" (force all items into one show), optional
+# headers = { Referer = "..." } (sent when scraping AND streaming),
+# optional enabled = false.
+
+# A fixed list.
+[[sources]]
+type = "static"
+name = "public-domain"
+items = [
+  { title = "Big Buck Bunny (2008)", url = "https://example.com/videos/big_buck_bunny_1080p.mp4" },
+]
+
+# A directory listing (nginx/Apache/caddy autoindex), crawled recursively.
+# Folder names are used for the show when a file is just "S01E02.mkv".
+# [[sources]]
+# type = "index"
+# name = "my-seedbox"
+# url = "https://seedbox.example.com/files/"
+# max_depth = 4
+# headers = { Authorization = "Basic ..." }
+
+# An M3U playlist of direct (VOD) links. Live channels are skipped.
+# [[sources]]
+# type = "m3u"
+# name = "vod-playlist"
+# url = "https://example.com/vod.m3u"
+
+# Generic HTML scraper.
+# [[sources]]
+# type = "html"
+# name = "some-site"
+# pages = ["https://example.com/videos"]
+# item_selector = "a.video-card"         # one element per item
+# item_attr = "href"                     # link attribute on that element
+# title_selector = ".title"              # name text, relative to the item
+# title_from = "text"                    # or "url" / "attr:title" when no title_selector
+# next_page_selector = "a.next"
+# max_pages = 5
+# follow = true                          # item link is a page; find the video on it:
+# media_selector = "video source[src]"   # ...by CSS selector,
+# media_attr = "src"
+# media_regex = 'file:\s*"([^"]+)"'      # ...or by regex over the page source
+# follow_concurrency = 4

@@ -1,0 +1,4 @@
+/target
+
+# local config (may hold tokens)
+/plexstream.toml
