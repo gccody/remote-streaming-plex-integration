@@ -1,3 +1,4 @@
+mod arr;
 mod catalog;
 mod config;
 mod fmp4;
@@ -12,6 +13,7 @@ mod store;
 mod vfs;
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -20,7 +22,7 @@ use fuser::{MountOption, SessionACL};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing::{error, info, warn};
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, FileEntry};
 use crate::config::Config;
 
 #[derive(Parser)]
@@ -83,11 +85,28 @@ async fn run(cfg: Config) -> Result<()> {
     let reader = reader::Reader::new(http.clone(), &cfg.cache);
     let mut catalog = Catalog::new(&cfg, http.clone())?;
     let shared = vfs::Shared::new();
+    let mount = Arc::new(Mount {
+        shared: shared.clone(),
+        catalog: Mutex::default(),
+        arr: OnceLock::new(),
+    });
+    if let Some(arr_cfg) = &cfg.arr {
+        let m = mount.clone();
+        let arr = arr::Arr::new(&cfg, arr_cfg, &http, move || {
+            m.publish(None);
+        })?;
+        let _ = mount.arr.set(arr.clone());
+        tokio::spawn(async move {
+            if let Err(e) = arr.run().await {
+                error!("Sonarr/Radarr API stopped: {e:#}");
+            }
+        });
+    }
 
     // Mount straight away with what the last run found; refresh afterwards.
     let initial = catalog.files();
-    shared.publish(&initial);
     info!("{} files from the saved catalog", initial.len());
+    mount.publish(Some(initial));
 
     prepare_mount_point(&cfg.mount_point)?;
     let mut opts = fuser::Config::default();
@@ -123,7 +142,7 @@ async fn run(cfg: Config) -> Result<()> {
     loop {
         // A long refresh publishes what it has found every few minutes.
         let progress = |files: Vec<_>| {
-            if shared.publish(&files) {
+            if mount.publish(Some(files.clone())) {
                 info!("{} files mounted so far", files.len());
                 if let Some(plex) = cfg.plex.clone() {
                     let client = http.client.clone();
@@ -139,7 +158,7 @@ async fn run(cfg: Config) -> Result<()> {
         match catalog.refresh(progress).await {
             Ok(()) => {
                 let files = catalog.files();
-                let changed = shared.publish(&files);
+                let changed = mount.publish(Some(files.clone()));
                 info!(
                     "{} files mounted{}",
                     files.len(),
@@ -170,6 +189,30 @@ async fn run(cfg: Config) -> Result<()> {
     info!("unmounting");
     drop(session);
     Ok(())
+}
+
+/// What the filesystem shows: the catalog's files and the titles Sonarr and
+/// Radarr grabbed.
+struct Mount {
+    shared: Arc<vfs::Shared>,
+    catalog: Mutex<Vec<(PathBuf, Arc<FileEntry>)>>,
+    arr: OnceLock<Arc<arr::Arr>>,
+}
+
+impl Mount {
+    /// Publish, with a new catalog file list if given. Returns true if the
+    /// set of files changed.
+    fn publish(&self, catalog: Option<Vec<(PathBuf, Arc<FileEntry>)>>) -> bool {
+        let mut current = self.catalog.lock().unwrap();
+        if let Some(files) = catalog {
+            *current = files;
+        }
+        let mut all = current.clone();
+        if let Some(arr) = self.arr.get() {
+            all.extend(arr.files());
+        }
+        self.shared.publish(&all)
+    }
 }
 
 /// Create the mount point, and clear a mount left behind by a crashed run.

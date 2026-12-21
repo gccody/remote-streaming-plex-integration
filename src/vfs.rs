@@ -227,9 +227,13 @@ impl Vfs {
     }
 
     fn attr(&self, ino: u64, node: &Node) -> FileAttr {
+        // Owner-writable on paper; the mount itself is read-only, so writes
+        // still fail. Without the write bit, .NET apps (Sonarr, Radarr) see
+        // a "read-only" file and try to chmod it, through the symlink, before
+        // moving the link, and that chmod fails the import.
         let (kind, size, perm, nlink) = match &node.kind {
-            NodeKind::Dir(_) => (FileType::Directory, 0, 0o555, 2),
-            NodeKind::File(f) => (FileType::RegularFile, f.size, 0o444, 1),
+            NodeKind::Dir(_) => (FileType::Directory, 0, 0o755, 2),
+            NodeKind::File(f) => (FileType::RegularFile, f.size, 0o644, 1),
         };
         FileAttr {
             ino: INodeNo(ino),

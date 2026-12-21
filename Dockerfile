@@ -21,6 +21,8 @@ COPY docker/plexstream.toml /config/plexstream.toml
 ENV PLEXSTREAM_CONFIG=/config/plexstream.toml \
     RUST_LOG=plexstream=info
 VOLUME ["/data"]
+# Sonarr/Radarr API, when [arr] is configured.
+EXPOSE 8687
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
   CMD grep -q ' fuse.plexstream ' /proc/mounts
 ENTRYPOINT ["plexstream"]

@@ -29,6 +29,7 @@ scan, direct-play, transcode and seek these files like local media.
 | `reader.rs` | Chunked Range reader with an in-memory cache and read-ahead |
 | `vfs.rs` | The FUSE filesystem (stable inodes, async reads) |
 | `plex.rs` | Asks Plex to rescan the libraries inside the mount when files change |
+| `arr/` | Sonarr / Radarr integration: a Newznab indexer and a SABnzbd download client that "download" titles as links into the mount |
 
 A source that fails or suddenly returns nothing keeps its previous items, so a
 site outage doesn't make Plex empty its library. Restarts mount instantly from
@@ -140,6 +141,89 @@ Restart=on-failure
 [Install]
 WantedBy=default.target
 ```
+
+## Sonarr and Radarr
+
+plexstream can act as an **indexer** and a **download client** for Sonarr and
+Radarr. Tag a series or movie, and its "downloads" come from plexstream:
+Sonarr and Radarr search, grab, import, rename and track them like any
+download, but each file is a symlink into the mount. Nothing is downloaded;
+Plex streams through the link.
+
+```
+Sonarr search ──> plexstream indexer: "Show.S01E02.1080p.WEB-DL-plexstream"
+Sonarr grab   ──> plexstream download client: finds and probes the stream,
+                  mounts it at <mount>/arr/<job>/..., puts a symlink to it in
+                  complete_dir/<category>/<release>/
+Sonarr import ──> moves the symlink into its root folder and renames it
+Plex          ──> reads the link -> the mount -> HTTP Range requests
+```
+
+Series and movies without the tag keep using your other indexers and
+download clients as before.
+
+### Setup
+
+1. Add to `plexstream.toml` and restart:
+
+   ```toml
+   [arr]
+   listen = "0.0.0.0:8687"
+   api_key = "pick-a-long-random-string"     # or PLEXSTREAM_API_KEY
+   complete_dir = "/mnt/plexstream/downloads" # finished "downloads" (symlinks)
+   # library_dirs = ["/media/tv", "/media/movies"]   # see "Cleaning up" below
+   ```
+
+2. In Sonarr and Radarr, *Settings → Tags*: create a tag, e.g. `stream`.
+3. *Settings → Indexers → + → Newznab (Custom)*: URL `http://<plexstream
+   host>:8687`, API path `/api`, the API key, categories `5000,5040` (Sonarr)
+   or `2000,2040` (Radarr), and the tag `stream`.
+4. *Settings → Download Clients → + → SABnzbd*: host and port of plexstream
+   (`8687`), the API key, category `tv` (Sonarr) or `movies` (Radarr), and the
+   tag `stream`. Leave *Remove Completed* on.
+5. Give a series or movie the `stream` tag (when adding it, or with *Edit*).
+   Searches for it now go to plexstream, and grabs are "downloaded" by it.
+6. Point Plex at Sonarr's and Radarr's root folders. Optionally add
+   *Settings → Connect → Plex Media Server* in Sonarr and Radarr so imports
+   trigger a scan.
+
+### What to know
+
+- **Same paths everywhere.** The links are absolute paths into the mount,
+  so Sonarr, Radarr and Plex must all see the mount at the same path (set
+  `mount_path` when that path differs from plexstream's `mount_point`, e.g.
+  in another container). Sonarr and Radarr must see `complete_dir` at the
+  path plexstream uses too (or add a *Remote Path Mapping*). Sonarr and
+  Radarr move the link itself, so `complete_dir` and the root folders don't
+  need to be on the same filesystem.
+- **What's offered.** Searches by TMDB id (Sonarr v4 and Radarr send it), by
+  TVDB id (mapped through Sonarr's metadata service) or by name. A movie is
+  offered once released, an episode once aired, and only when a stream
+  provider lists it (`check_availability`). Episodes use TMDB numbering,
+  which matches TVDB for most shows; daily shows and anime absolute
+  numbering aren't supported.
+- **Quality.** Releases are named with `quality` (`1080p.WEB-DL`) and sized
+  at `mb_per_minute` (20 MB) per minute of running time, because the stream
+  isn't probed until it's grabbed. After import Sonarr and Radarr read the
+  real resolution from the file. A grab takes seconds, or a couple of
+  minutes for HLS hosts that make every segment be probed.
+- **New episodes.** The RSS feed lists episodes aired in the last 14 days of
+  shows grabbed through plexstream before (episodes grabbed already are left
+  out), so new episodes of tagged shows are grabbed as they air.
+- **Expiring links** are renewed when a read fails, and each grabbed stream
+  is checked again every `recheck_days`.
+- **Cleaning up.** A grab stays mounted after it leaves the download
+  client's history, since the library links to it. With `library_dirs` set to
+  Sonarr's and Radarr's root folders, a grab that nothing there links to any
+  more (deleted or upgraded in Sonarr/Radarr) is dropped a day after it
+  finished. Without it, grabs stay mounted (about 1 KB of state each, plus
+  the HLS segment list).
+
+In Docker, put `complete_dir` inside the shared `/mnt/plexstream` folder (as
+in `docker/plexstream.toml`) and give the Sonarr and Radarr containers the
+same `/mnt/plexstream:/mnt/plexstream:rslave` bind as Plex; reach plexstream
+at `http://plexstream:8687` on the compose network. Plex must see Sonarr's
+and Radarr's root folders at the paths they use.
 
 ## Writing sources
 

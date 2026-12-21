@@ -657,6 +657,24 @@ async fn cinemaos(http: &Http, tmdb: u64, ep: Option<(u32, u32)>) -> Result<Vec<
         .collect())
 }
 
+/// The first of `providers` that offers a stream for a TMDB title (without
+/// probing it).
+pub async fn first_offering(
+    http: &Http,
+    tmdb: u64,
+    ep: Option<(u32, u32)>,
+    providers: &[Provider],
+) -> Option<Provider> {
+    for p in providers {
+        match candidates(http, *p, tmdb, ep).await {
+            Ok(c) if !c.is_empty() => return Some(*p),
+            Ok(_) => debug!("{p}: nothing for TMDB {tmdb} {ep:?}"),
+            Err(e) => debug!("{p}: {e:#}"),
+        }
+    }
+    None
+}
+
 /// Every stream the given providers offer for a TMDB title (unprobed).
 pub async fn tmdb_candidates(
     http: &Http,

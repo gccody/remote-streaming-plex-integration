@@ -18,6 +18,15 @@ readahead_chunks = 2
 # [plex]
 # url = "http://plex:32400"
 
+# Sonarr / Radarr integration (see README "Sonarr and Radarr"). Reach it at
+# http://plexstream:8687 from containers on the same compose network. The
+# downloads folder sits in the shared /mnt/plexstream, so the symlinks in it
+# resolve the same way in every container that binds /mnt/plexstream.
+# [arr]
+# listen = "0.0.0.0:8687"
+# api_key = "pick-a-long-random-string"   # or set PLEXSTREAM_API_KEY
+# complete_dir = "/mnt/plexstream/downloads"
+
 # Add your sources here; see plexstream.example.toml for every source type.
 # [[sources]]
 # type = "index"
