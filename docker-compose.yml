@@ -2,11 +2,15 @@
 # the plexstream container reaches the host (and Plex) through mount
 # propagation, which Docker Desktop on macOS/Windows does not support.
 #
-#   cp docker/plexstream.toml plexstream.toml   # add your sources
+#   cp docker/plexstream.toml plexstream.toml
 #   PLEX_CLAIM=claim-xxxx docker compose up -d  # claim token: https://plex.tv/claim
 #
-# In Plex, add libraries on /mnt/plexstream/library/Movies and
-# /mnt/plexstream/library/TV Shows.
+# Then open http://<this machine>:8688 and create the admin account.
+# In Plex, add libraries on /library/Movies and /library/TV Shows. (Titles of
+# your own [[sources]] are under /mnt/plexstream/library instead.)
+#
+# Every container must see the library, the mount and the downloads at the
+# same paths: files in the library link to the mount.
 #
 # Both containers bind the *folder* /mnt/plexstream and plexstream mounts the
 # library inside it, at /mnt/plexstream/library. Binding the FUSE mount itself
@@ -23,6 +27,8 @@ services:
       - SYS_ADMIN
     security_opt:
       - apparmor:unconfined
+    ports:
+      - "8688:8688"
     environment:
       - PLEX_TOKEN=${PLEX_TOKEN:-}
       - PLEXSTREAM_API_KEY=${PLEXSTREAM_API_KEY:-}
@@ -31,6 +37,11 @@ services:
       - plexstream-data:/data
       # rshared sends the mount made inside this folder back out to the host.
       - ${PLEXSTREAM_DIR:-/mnt/plexstream}:/mnt/plexstream:rshared
+      - ${LIBRARY_DIR:-./library}:/library
+      - ${DOWNLOADS_DIR:-./downloads}:/downloads
+    # Convert with an Intel or AMD GPU: add `- /dev/dri` to `devices` above.
+    # With an NVIDIA one (needs the NVIDIA container toolkit):
+    # gpus: all
 
   plex:
     image: plexinc/pms-docker:latest
@@ -48,8 +59,47 @@ services:
       - plex-transcode:/transcode
       # rslave: Plex sees plexstream's mount appear, go and come back.
       - ${PLEXSTREAM_DIR:-/mnt/plexstream}:/mnt/plexstream:rslave
+      - ${LIBRARY_DIR:-./library}:/library
+
+  # Optional programs that find and download releases. Start them with
+  #   docker compose --profile downloads up -d
+  # and add them in plexstream under Settings, Downloads, as
+  # http://prowlarr:9696/<n>/api, http://qbittorrent:8080 and
+  # http://sabnzbd:8080. Set their download folders to /downloads/torrents and
+  # /downloads/usenet.
+  prowlarr:
+    profiles: [downloads]
+    image: lscr.io/linuxserver/prowlarr:latest
+    restart: unless-stopped
+    ports:
+      - "9696:9696"
+    volumes:
+      - prowlarr-config:/config
+
+  qbittorrent:
+    profiles: [downloads]
+    image: lscr.io/linuxserver/qbittorrent:latest
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - qbittorrent-config:/config
+      - ${DOWNLOADS_DIR:-./downloads}:/downloads
+
+  sabnzbd:
+    profiles: [downloads]
+    image: lscr.io/linuxserver/sabnzbd:latest
+    restart: unless-stopped
+    ports:
+      - "8081:8080"
+    volumes:
+      - sabnzbd-config:/config
+      - ${DOWNLOADS_DIR:-./downloads}:/downloads
 
 volumes:
   plexstream-data:
+  prowlarr-config:
+  qbittorrent-config:
+  sabnzbd-config:
   plex-config:
   plex-transcode:

@@ -19,9 +19,24 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - run: cargo fmt --check
       - run: cargo clippy --locked -- -D warnings
       - run: cargo test --locked
+
+  # The real program with ffmpeg, qBittorrent and a mount, against a fake
+  # internet.
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg fuse3 qbittorrent-nox
+      - run: cargo build --locked
+      - run: python3 tests/e2e/run.py --work "$RUNNER_TEMP/e2e"
+      - if: failure()
+        run: tail -n 200 "$RUNNER_TEMP/e2e/plexstream.log"
 
   image:
     needs: test

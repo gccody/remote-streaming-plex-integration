@@ -20,6 +20,17 @@ dedupe = true
 
 # state_dir = "/var/lib/plexstream"   # default: ~/.local/share/plexstream
 
+# The media manager: people request movies and shows in a web UI, others approve
+# them, and they end up in a library for Plex, streamed or saved. Indexers,
+# download clients, subtitles, roles and the rest are set in the web UI.
+# Needs ffmpeg and ffprobe. Remove this section to do without it.
+[server]
+listen = "0.0.0.0:8688"            # http://this-machine:8688
+library_dir = "/srv/media"         # point Plex at <library_dir>/Movies and /TV Shows
+# work_dir = "/srv/media/.work"    # for downloads of streams and conversions; default: in state_dir
+# mount_path = "/mnt/plexstream"   # where Plex sees mount_point, if elsewhere
+# trust_proxy = true               # behind a reverse proxy that sets X-Forwarded-For/-Proto
+
 [http]
 # user_agent = "Mozilla/5.0 ..."   # default: a desktop Chrome UA (some providers require one)
 # max_video_height = 1080          # cap the HLS variant picked; 0 = best

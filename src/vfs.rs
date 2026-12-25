@@ -327,6 +327,7 @@ impl Filesystem for Vfs {
         match tree.nodes.get(&ino.0).map(|n| &n.kind) {
             Some(NodeKind::File(f)) => {
                 let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+                f.opened();
                 self.handles.lock().unwrap().insert(fh, f.clone());
                 reply.opened(FileHandle(fh), FopenFlags::FOPEN_KEEP_CACHE);
             }
@@ -352,7 +353,9 @@ impl Filesystem for Vfs {
         // Answer from a tokio task so one slow request doesn't hold up the session.
         let reader = self.reader.clone();
         self.rt.spawn(async move {
-            match reader.read(&entry, offset, size).await {
+            let result = reader.read(&entry, offset, size).await;
+            entry.read_done(result.is_ok());
+            match result {
                 Ok(data) => reply.data(&data),
                 Err(e) => {
                     warn!("read {} @{offset}+{size}: {e:#}", entry.url);
@@ -372,7 +375,9 @@ impl Filesystem for Vfs {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        self.handles.lock().unwrap().remove(&fh.0);
+        if let Some(f) = self.handles.lock().unwrap().remove(&fh.0) {
+            f.closed();
+        }
         reply.ok();
     }
 

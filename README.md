@@ -2,8 +2,18 @@
 
 # Remote-Streaming-Plex-Integration (`plexstream`)
 
-Scrapes web pages, directory listings and playlists for video streams and mounts
-them as a read-only FUSE filesystem laid out the way Plex expects:
+A media manager for Plex in one program. People ask for movies and shows, the
+right people approve, and the title can be streamed minutes later. If it is to
+be kept, a high quality copy is downloaded in the background, converted to
+something every device plays, given subtitles, and put in the stream's place.
+
+It does the work of Overseerr, Radarr, Sonarr, Bazarr and Tdarr, see
+[The media manager](#the-media-manager). It can also just mount: what its
+sources list shows up as files, without the manager and without saving anything.
+
+Underneath, it finds video streams on web pages, directory listings and
+playlists and mounts them as a read-only FUSE filesystem laid out the way Plex
+expects:
 
 ```
 /mnt/plexstream/
@@ -14,6 +24,97 @@ them as a read-only FUSE filesystem laid out the way Plex expects:
 Nothing is downloaded up front. When Plex (or anything else) reads a file, the
 read is turned into HTTP Range requests against the original URL, so Plex can
 scan, direct-play, transcode and seek these files like local media.
+
+## The media manager
+
+```
+request ─▶ approval ─▶ online: a link to a stream, in Plex within minutes
+                          │
+                          └─ "on the server"? ─▶ download ─▶ convert ─▶ subtitles ─▶ file replaces the link
+```
+
+1. **Request.** People sign in (with a password, or with Plex), search, and
+   request a movie, a whole show or some seasons.
+2. **Approval.** Under *Settings → General* you list the roles that must
+   approve, in order (say *Parent*, then *Manager*). Without a chain, anyone who
+   may approve requests can. An admin's approval settles it at once; nobody else
+   approves their own requests. Roles can also skip approval, and have limits on
+   how much they request.
+3. **Online.** The title is found on your own servers, your `[[sources]]` or the
+   built-in providers, and a link to the stream is put in the library. Plex is
+   told to scan. For *online only* titles this is all.
+4. **On the server.** People whose role allows it choose this per title or
+   season, and can change their mind. In the background, plexstream searches your
+   indexers (Torznab and Newznab: Prowlarr, Jackett, NZBHydra2), picks the best
+   release for the quality profile, and hands it to qBittorrent, Transmission or
+   SABnzbd. Broken, fake or stalled downloads go on a blocklist, and the next
+   release is tried. If there is no release at all, the stream itself is saved.
+5. **Conversion.** The file becomes an MP4 with H.264 video (or HEVC or AV1), a
+   stereo AAC track and a 5.1 track, ready to stream. HDR becomes SDR, and video
+   that already fits is copied as it is. NVIDIA, Intel and AMD encoders are used
+   when they work. The result is checked before it is used.
+6. **Subtitles** come from the release, or from OpenSubtitles.com, SubDL and
+   Gestdown.
+7. **The swap.** The file takes the link's name, once nobody has watched the
+   stream for 5 minutes. To Plex it is the same movie, so what was watched stays
+   watched.
+
+New episodes of a requested show go through steps 3 to 7 as they air.
+
+### Setting it up
+
+Put a `[server]` section in `plexstream.toml` (the example files have one), start
+plexstream, open `http://<machine>:8688` and create the admin account. **Do that
+right away:** whoever opens the page first gets to. Then, under *Settings*:
+
+| Page | What it needs |
+| --- | --- |
+| General | A free TMDB API key (recommended), and who approves |
+| Streaming | Your own servers and providers to look for streams on |
+| Downloads | Indexers and download clients; without them, streams are saved instead |
+| Quality | Profiles for releases, and what files are converted to |
+| Subtitles | Languages and accounts |
+| Plex | The server's address and token, and signing in with Plex |
+| Notifications | Discord, ntfy or any webhook |
+
+Every service has a *Test* button. In Plex, add `<library_dir>/Movies` and
+`<library_dir>/TV Shows` as libraries.
+
+- plexstream, Plex and the download clients should see files at the same paths.
+  Where they don't, there are settings to translate them. Plex needs to see
+  both `library_dir` and `mount_point`, since the library links to the mount.
+- For access from outside your home, use a reverse proxy with HTTPS and set
+  `trust_proxy = true`.
+- Films you already have can be taken in under *Settings → System*. Name their
+  folders `Title (Year)` or `Title (Year) {tmdb-123}`. Files plexstream didn't
+  put there or take in are never replaced or deleted, and neither are torrents
+  your client had before.
+- `library_dir` gets a marker file, `.plexstream`. If it is missing later, the
+  disk probably isn't mounted, and nothing is written or deleted until it is back.
+- Settings, accounts and history are in `<state_dir>/manager.db` (SQLite), readable
+  by its owner only since it holds your API keys. Back it up by copying it while
+  plexstream is stopped.
+
+### Permissions
+
+A role is a set of these, plus limits on requests. *Admin*, *Manager*, *Trusted*
+and *Member* are there from the start, and all but *Admin* can be changed.
+
+| Permission | Allows |
+| --- | --- |
+| `request_movies`, `request_tv` | Requesting |
+| `auto_approve` | Getting requests without approval |
+| `choose_storage` | Choosing *online only* or *on the server* for one's own titles |
+| `approve_requests` | Seeing everyone's requests, and deciding on them |
+| `manage_library` | Changing and removing titles, picking releases, seeing downloads |
+| `manage_users` | Adding people and changing their roles (not beyond one's own, and not into a role that approves requests) |
+| `admin` | Everything, settings included |
+
+### API
+
+The web UI uses a JSON API under `/api/v1`, open to scripts with the key from
+*Settings → System*: `curl -H "X-Api-Key: …" http://localhost:8688/api/v1/requests`.
+The routes are listed in `src/manager/api/mod.rs`. `/health` answers `ok`.
 
 ## How it works
 
@@ -29,6 +130,7 @@ scan, direct-play, transcode and seek these files like local media.
 | `reader.rs` | Chunked Range reader with an in-memory cache and read-ahead |
 | `vfs.rs` | The FUSE filesystem (stable inodes, async reads) |
 | `plex.rs` | Asks Plex to rescan the libraries inside the mount when files change |
+| `manager/` | The media manager; one module per step (`requests`, `online`, `acquire`, `process`, …), described in `manager/mod.rs` |
 | `arr/` | Sonarr / Radarr integration: a Newznab indexer and a SABnzbd download client that "download" titles as links into the mount |
 
 A source that fails or suddenly returns nothing keeps its previous items, so a
@@ -75,12 +177,19 @@ mount propagation, which Docker Desktop on macOS/Windows doesn't support.
 
 ```sh
 sudo mkdir -p /mnt/plexstream
-cp docker/plexstream.toml plexstream.toml    # add your [[sources]]
+cp docker/plexstream.toml plexstream.toml
 PLEX_CLAIM=claim-xxxx docker compose up -d   # claim token: https://plex.tv/claim
 ```
 
-Then, in Plex, add a **Movies** library on `/mnt/plexstream/library/Movies` and
-a **TV Shows** library on `/mnt/plexstream/library/TV Shows`. To have new items
+Open <http://localhost:8688> and create the admin account, then, in Plex, add a
+**Movies** library on `/library/Movies` and a **TV Shows** library on
+`/library/TV Shows`. The library is `./library` on the host; set `LIBRARY_DIR`
+for another place. `docker compose --profile downloads up -d` also starts
+Prowlarr, qBittorrent and SABnzbd; add them under *Settings → Downloads*. (SABnzbd
+only answers to names on its `host_whitelist`: add `sabnzbd`.)
+
+Titles of your own `[[sources]]` don't go through the manager; add libraries on
+`/mnt/plexstream/library/Movies` and `/mnt/plexstream/library/TV Shows` for them. To have new ones
 trigger a scan, uncomment `[plex]` in `plexstream.toml` and set `PLEX_TOKEN`
 (see [finding your token](https://support.plex.tv/articles/204059436)).
 
@@ -96,6 +205,8 @@ The image is published to `ghcr.io/gccody/remote-streaming-plex-integration`
 on every push to `main`; `docker compose build` builds it locally instead.
 
 ## Without Docker
+
+Needs FUSE 3 and, for the media manager, ffmpeg.
 
 ```sh
 cargo build --release
@@ -341,7 +452,14 @@ Only point this at content you have the right to stream.
 
 ## Development
 
+The manager's end-to-end test runs the real program with a real qBittorrent (and
+SABnzbd and Plex, if you have them) against stand-ins for everything on the
+internet: requests, approvals, streams, downloads, conversion, subtitles, crashes
+and broken services. It needs ffmpeg, `qbittorrent-nox` and Python; see the top of
+`tests/e2e/run.py`.
+
 ```sh
+python3 tests/e2e/run.py
 cargo test
 # Local Range-capable server with directory listings, for testing sources:
 python3 scripts/dev-server.py ./some-media-dir 8765

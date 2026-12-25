@@ -1,8 +1,10 @@
 mod arr;
 mod catalog;
 mod config;
+mod dates;
 mod fmp4;
 mod http;
+mod manager;
 mod naming;
 mod plex;
 mod reader;
@@ -10,6 +12,7 @@ mod resolve;
 mod sites;
 mod sources;
 mod store;
+mod stream;
 mod vfs;
 
 use std::path::{Path, PathBuf};
@@ -89,6 +92,7 @@ async fn run(cfg: Config) -> Result<()> {
         shared: shared.clone(),
         catalog: Mutex::default(),
         arr: OnceLock::new(),
+        manager: OnceLock::new(),
     });
     if let Some(arr_cfg) = &cfg.arr {
         let m = mount.clone();
@@ -101,6 +105,21 @@ async fn run(cfg: Config) -> Result<()> {
                 error!("Sonarr/Radarr API stopped: {e:#}");
             }
         });
+    }
+
+    if let Some(server) = &cfg.server {
+        let (publish, sources) = (mount.clone(), mount.clone());
+        let host = manager::Host {
+            http: http.clone(),
+            reader: reader.clone(),
+            publish: Box::new(move || {
+                publish.publish(None);
+            }),
+            sources: Box::new(move || sources.catalog.lock().unwrap().clone()),
+        };
+        let _ = mount
+            .manager
+            .set(manager::Manager::new(&cfg, server, host)?);
     }
 
     // Mount straight away with what the last run found; refresh afterwards.
@@ -133,6 +152,16 @@ async fn run(cfg: Config) -> Result<()> {
         format!("mounting {}{hint}", cfg.mount_point.display())
     })?;
     info!("mounted at {}", cfg.mount_point.display());
+    // Only now: its links lead into the mount.
+    let mut manager = tokio::spawn({
+        let m = mount.manager.get().cloned();
+        async move {
+            match m {
+                Some(m) => m.run().await.inspect_err(|e| error!("manager: {e:#}")),
+                None => std::future::pending().await,
+            }
+        }
+    });
 
     let mut sigterm = signal(SignalKind::terminate())?;
     let interval = Duration::from_secs(cfg.refresh_interval_secs.max(60));
@@ -176,7 +205,7 @@ async fn run(cfg: Config) -> Result<()> {
             )
             .await
             {
-                Ok(()) => scan_pending = false,
+                Ok(_) => scan_pending = false,
                 Err(e) => warn!("Plex scan (will retry next refresh): {e:#}"),
             }
         }
@@ -184,6 +213,10 @@ async fn run(cfg: Config) -> Result<()> {
             _ = tokio::time::sleep(interval) => {}
             _ = tokio::signal::ctrl_c() => break,
             _ = sigterm.recv() => break,
+            r = &mut manager => {
+                drop(session);
+                return r.context("the manager crashed")?;
+            }
         }
     }
     info!("unmounting");
@@ -191,12 +224,13 @@ async fn run(cfg: Config) -> Result<()> {
     Ok(())
 }
 
-/// What the filesystem shows: the catalog's files and the titles Sonarr and
-/// Radarr grabbed.
+/// What the filesystem shows: the catalog's files, the titles Sonarr and
+/// Radarr grabbed, and the manager's streams.
 struct Mount {
     shared: Arc<vfs::Shared>,
     catalog: Mutex<Vec<(PathBuf, Arc<FileEntry>)>>,
     arr: OnceLock<Arc<arr::Arr>>,
+    manager: OnceLock<Arc<manager::Manager>>,
 }
 
 impl Mount {
@@ -210,6 +244,16 @@ impl Mount {
         let mut all = current.clone();
         if let Some(arr) = self.arr.get() {
             all.extend(arr.files());
+        }
+        if let Some(m) = self.manager.get() {
+            match m.files() {
+                Ok(files) => all.extend(files),
+                Err(e) => {
+                    error!("listing streams: {e:#}");
+                    // Keep what is mounted.
+                    return false;
+                }
+            }
         }
         self.shared.publish(&all)
     }
