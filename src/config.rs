@@ -41,8 +41,34 @@ pub struct Config {
     /// "download" titles as links into the mount.
     #[serde(default)]
     pub arr: Option<ArrConfig>,
+    /// The media manager: web UI, requests, downloads, conversion.
+    #[serde(default)]
+    pub server: Option<ServerConfig>,
     #[serde(default)]
     pub sources: Vec<SourceConfig>,
+}
+
+/// Only what must be known before the web UI runs; the rest is set there.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerConfig {
+    /// Address of the web UI and API (`host:port`).
+    #[serde(default = "default_server_listen")]
+    pub listen: String,
+    /// The library Plex reads: `Movies` and `TV Shows` are made inside.
+    pub library_dir: PathBuf,
+    /// Space for saving streams and converting. Defaults to `work` in the
+    /// state directory; best on the same file system as `library_dir`.
+    #[serde(default)]
+    pub work_dir: Option<PathBuf>,
+    /// Where Plex sees `mount_point`, when that differs (containers). Links
+    /// to streamed titles point there.
+    #[serde(default)]
+    pub mount_path: Option<PathBuf>,
+    /// Take the visitor's address and protocol from `X-Forwarded-*` headers.
+    /// Only behind a reverse proxy that sets them.
+    #[serde(default)]
+    pub trust_proxy: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -354,6 +380,9 @@ fn default_follow_concurrency() -> usize {
 fn default_max_items() -> usize {
     100
 }
+fn default_server_listen() -> String {
+    "0.0.0.0:8688".into()
+}
 fn default_arr_listen() -> String {
     "0.0.0.0:8687".into()
 }
@@ -392,6 +421,20 @@ impl Config {
                 bail!("arr.mount_path must be an absolute path");
             }
         }
+        if let Some(s) = &self.server {
+            for (name, dir) in [
+                ("library_dir", Some(&s.library_dir)),
+                ("work_dir", s.work_dir.as_ref()),
+                ("mount_path", s.mount_path.as_ref()),
+            ] {
+                if dir.is_some_and(|d| !d.is_absolute()) {
+                    bail!("server.{name} must be an absolute path");
+                }
+            }
+            if s.library_dir.starts_with(&self.mount_point) {
+                bail!("server.library_dir can't be inside mount_point, which is read-only");
+            }
+        }
         let mut names = std::collections::HashSet::new();
         for s in &self.sources {
             if !names.insert(&s.common().name) {
@@ -428,5 +471,22 @@ impl Config {
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
             .unwrap_or_else(|| PathBuf::from("."));
         base.join("plexstream")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shipped_configs_load() {
+        for f in ["plexstream.example.toml", "docker/plexstream.toml"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(f);
+            let cfg = Config::load(&path).unwrap_or_else(|e| panic!("{f}: {e:#}"));
+            assert!(
+                f.starts_with("plexstream.example") || cfg.server.is_some(),
+                "{f}"
+            );
+        }
     }
 }

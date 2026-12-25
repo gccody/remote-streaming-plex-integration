@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -69,6 +69,12 @@ pub struct FileEntry {
     generation: AtomicU64,
     /// When the stream was last re-resolved (to avoid hammering a provider).
     pub refreshed: tokio::sync::Mutex<Option<Instant>>,
+    /// Unix seconds of the last use through the mount.
+    last_read: AtomicU64,
+    /// Open file handles in the mount.
+    open: AtomicU64,
+    /// A read failed and looking the stream up again didn't help.
+    broken: AtomicBool,
 }
 
 /// Where a file's bytes currently come from.
@@ -106,7 +112,39 @@ impl FileEntry {
             fresh: RwLock::new(None),
             generation: AtomicU64::new(0),
             refreshed: tokio::sync::Mutex::new(None),
+            last_read: AtomicU64::new(0),
+            open: AtomicU64::new(0),
+            broken: AtomicBool::new(false),
         }
+    }
+
+    /// Note how a read through the mount went.
+    pub fn read_done(&self, ok: bool) {
+        if ok {
+            self.last_read.store(unix_now(), Ordering::Relaxed);
+        }
+        self.broken.store(!ok, Ordering::Relaxed);
+    }
+
+    pub fn opened(&self) {
+        self.open.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn closed(&self) {
+        self.last_read.store(unix_now(), Ordering::Relaxed);
+        self.open.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Someone may be watching it: it is open, or was used in the last `secs`
+    /// seconds. (Reads alone don't tell: we don't see those that the kernel
+    /// answers from its cache.)
+    pub fn in_use(&self, secs: u64) -> bool {
+        self.open.load(Ordering::Relaxed) > 0
+            || unix_now().saturating_sub(self.last_read.load(Ordering::Relaxed)) < secs
+    }
+
+    pub fn is_broken(&self) -> bool {
+        self.broken.load(Ordering::Relaxed)
     }
 
     /// A file served from a stream already in memory.
@@ -201,7 +239,7 @@ type TitleKey = (u64, Option<(u32, u32)>);
 fn title_key(resolve: Option<&Resolve>) -> Option<TitleKey> {
     match resolve? {
         Resolve::Tmdb { tmdb, episode, .. } => Some((*tmdb, *episode)),
-        Resolve::Site { .. } => None,
+        Resolve::Site { .. } | Resolve::Direct { .. } => None,
     }
 }
 

@@ -38,11 +38,11 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 use url::Url;
 
-use crate::catalog::{self, FileEntry, hash, unix_now};
+use crate::catalog::{FileEntry, hash, unix_now};
 use crate::config::{ArrConfig, Config};
-use crate::http::{Headers, Http};
-use crate::naming;
+use crate::http::Http;
 use crate::resolve::{self, DEFAULT_PROVIDERS, Provider, Resolve};
+use crate::stream::{Stored, StreamStore};
 
 use meta::Meta;
 
@@ -130,27 +130,6 @@ enum Status {
     Failed,
 }
 
-/// A grabbed title's stream, as probed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Stored {
-    ext: String,
-    size: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    content_type: Option<String>,
-    stream: Url,
-    #[serde(default, skip_serializing_if = "Headers::is_empty")]
-    stream_headers: Headers,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    segments_file: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    index_file: Option<String>,
-    resolve: Resolve,
-    /// Unix seconds of the last successful probe.
-    checked: u64,
-    /// Which provider it came from.
-    label: String,
-}
-
 /// One grab ("download") from Sonarr or Radarr.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Job {
@@ -185,11 +164,10 @@ pub struct Arr {
     cfg: ArrConfig,
     api_key: String,
     http: Http,
+    streams: StreamStore,
     meta: Meta,
     providers: Vec<Provider>,
     state_path: PathBuf,
-    segments_dir: PathBuf,
-    index_dir: PathBuf,
     /// Where Sonarr, Radarr and Plex see the mount.
     mount_path: PathBuf,
     /// Seconds a probe stays good (0 = never re-checked).
@@ -212,10 +190,7 @@ impl Arr {
         on_change: impl Fn() + Send + Sync + 'static,
     ) -> Result<Arc<Self>> {
         let dir = cfg.state_dir().join("arr");
-        let (segments_dir, index_dir) = (dir.join("segments"), dir.join("index"));
-        for d in [&segments_dir, &index_dir] {
-            std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
-        }
+        let streams = StreamStore::new(http, &dir)?;
         std::fs::create_dir_all(&arr.complete_dir)
             .with_context(|| format!("creating {}", arr.complete_dir.display()))?;
         let state_path = dir.join("jobs.json");
@@ -228,13 +203,11 @@ impl Arr {
         Ok(Arc::new(Self {
             cfg: arr.clone(),
             api_key: arr.api_key().unwrap_or_default(),
-            // Its own index folder, so the catalog's pruning leaves it alone.
-            http: http.clone().with_index_dir(index_dir.clone()),
+            http: streams.http().clone(),
+            streams,
             meta: Meta::new(http.clone()),
             providers: DEFAULT_PROVIDERS.to_vec(),
             state_path,
-            segments_dir,
-            index_dir,
             mount_path: arr
                 .mount_path
                 .clone()
@@ -308,17 +281,7 @@ impl Arr {
 
     fn entry(&self, job: &Job, f: &Stored) -> FileEntry {
         let id = Url::parse(&format!("plexstream://arr/{}", job.id)).expect("valid URL");
-        let mut e = FileEntry::new(
-            hash(id.as_str()),
-            id,
-            f.size,
-            UNIX_EPOCH + Duration::from_secs(job.finished.max(job.added)),
-            f.stream.clone(),
-            Http::header_map(&f.stream_headers).unwrap_or_default(),
-            f.segments_file.as_ref().map(|s| self.segments_dir.join(s)),
-        );
-        e.resolve = Some(f.resolve.clone());
-        e
+        self.streams.entry(id, f, job.finished.max(job.added))
     }
 
     fn save(&self) {
@@ -431,25 +394,7 @@ impl Arr {
             providers: self.providers.clone(),
             runtime,
         };
-        self.probe(r).await
-    }
-
-    async fn probe(&self, r: Resolve) -> Result<Stored> {
-        let o = resolve::open(&self.http, &r, &Headers::new(), None).await?;
-        let (segments_file, index_file) =
-            catalog::store_segments(&self.segments_dir, &o.probe).await?;
-        Ok(Stored {
-            ext: naming::extension(&o.url, o.probe.content_type.as_deref()),
-            size: o.probe.size,
-            content_type: o.probe.content_type,
-            stream: o.url,
-            stream_headers: o.headers,
-            segments_file,
-            index_file,
-            resolve: r,
-            checked: unix_now(),
-            label: o.label,
-        })
+        self.streams.probe(r).await
     }
 
     /// Minutes, to tell the title from a preview cut.
@@ -559,7 +504,7 @@ impl Arr {
             .collect();
         let mut changed = false;
         for (id, r) in due {
-            match tokio::time::timeout(GRAB_TIMEOUT, self.probe(r)).await {
+            match tokio::time::timeout(GRAB_TIMEOUT, self.streams.probe(r)).await {
                 Ok(Ok(stored)) => {
                     debug!("re-checked {id}: {} bytes", stored.size);
                     self.update(&id, |j| j.file = Some(stored));
@@ -621,10 +566,8 @@ impl Arr {
     /// Delete stored segment lists and indexes no job uses.
     fn prune(&self) {
         let jobs = self.jobs.lock().unwrap();
-        let files = || jobs.values().filter_map(|j| j.file.as_ref());
-        let lists: HashSet<&str> = files().filter_map(|f| f.segments_file.as_deref()).collect();
-        let indexes: HashSet<&str> = files().filter_map(|f| f.index_file.as_deref()).collect();
-        catalog::prune_stored(&self.segments_dir, &self.index_dir, &lists, &indexes);
+        self.streams
+            .prune(jobs.values().filter_map(|j| j.file.as_ref()));
     }
 
     /// Whether a provider offers `want` (checked once per couple of hours).
@@ -775,60 +718,6 @@ fn respond(ctype: &'static str, body: String) -> Response {
         .expect("valid response")
 }
 
-// ---------------------------------------------------------------- dates
-
-/// Days since 1970-01-01 of a civil date (proleptic Gregorian).
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (i64::from(m) + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// (year, month, day) of a day count since 1970-01-01.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
-}
-
-/// Unix seconds of a `YYYY-MM-DD` date (midnight UTC).
-fn parse_date(s: &str) -> Option<u64> {
-    let mut it = s.get(..10)?.split('-');
-    let y = it.next()?.parse().ok()?;
-    let m = it.next()?.parse().ok()?;
-    let d = it.next()?.parse().ok()?;
-    u64::try_from(days_from_civil(y, m, d) * 86_400).ok()
-}
-
-/// RFC 2822 date, as RSS wants it.
-fn rfc2822(unix: u64) -> String {
-    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let days = (unix / 86_400) as i64;
-    let secs = unix % 86_400;
-    let (y, m, d) = civil_from_days(days);
-    format!(
-        "{}, {d:02} {} {y} {:02}:{:02}:{:02} +0000",
-        DAYS[days.rem_euclid(7) as usize],
-        MONTHS[(m - 1) as usize],
-        secs / 3600,
-        secs / 60 % 60,
-        secs % 60
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -848,17 +737,6 @@ mod tests {
         assert_eq!(Want::parse_id("tv-1396-1-2"), Some((e, None)));
         assert_eq!(Want::parse_id("tv-1396"), None);
         assert_eq!(Want::parse_id("nope"), None);
-    }
-
-    #[test]
-    fn dates() {
-        assert_eq!(parse_date("1970-01-01"), Some(0));
-        assert_eq!(parse_date("2008-01-20"), Some(1_200_787_200));
-        assert_eq!(rfc2822(1_200_787_200), "Sun, 20 Jan 2008 00:00:00 +0000");
-        assert_eq!(rfc2822(0), "Thu, 01 Jan 1970 00:00:00 +0000");
-        let d = days_from_civil(2026, 12, 21);
-        assert_eq!(civil_from_days(d), (2026, 12, 21));
-        assert_eq!(parse_date("bad"), None);
     }
 
     #[test]

@@ -2,4 +2,5 @@
 !Cargo.toml
 !Cargo.lock
 !src/
+!web/
 !docker/plexstream.toml

@@ -35,6 +35,12 @@ pub enum Resolve {
     },
     /// A site-specific lookup, handled by `sites::resolve`.
     Site { preset: String, key: String },
+    /// A plain URL (one's own server): "looking it up" is trying it again.
+    Direct {
+        url: Url,
+        #[serde(default, skip_serializing_if = "Headers::is_empty")]
+        headers: Headers,
+    },
 }
 
 /// Embed providers that hand out playable streams over plain HTTP.
@@ -56,6 +62,18 @@ pub enum Provider {
     /// mapple.fun's stream API (proof-of-work sessions): MPEG-TS HLS up to
     /// 1080p with URLs signed for about a year.
     Mapple,
+}
+
+impl Provider {
+    pub const ALL: [Self; 7] = [
+        Self::Cno,
+        Self::Mapple,
+        Self::Punkflix,
+        Self::Vidrock,
+        Self::Vidrift,
+        Self::Braflix,
+        Self::Cinemaos,
+    ];
 }
 
 impl fmt::Display for Provider {
@@ -157,6 +175,22 @@ pub async fn open(
             }
             Err(e) => errors.push(format!("{preset}: {e:#}")),
         },
+        Resolve::Direct { url, headers } => {
+            let c = Candidate {
+                url: url.clone(),
+                headers: headers.clone(),
+                label: String::new(),
+            };
+            let want = Want {
+                size: want_size,
+                runtime: None,
+            };
+            if let Some(o) =
+                probe_first(http, "direct", vec![c], base_headers, want, &mut errors).await
+            {
+                return Ok(o);
+            }
+        }
     }
     if errors.is_empty() {
         bail!("no stream found");
@@ -189,38 +223,36 @@ async fn probe_first(
     for c in cands {
         let mut headers = base_headers.clone();
         headers.extend(c.headers.clone());
+        let shown = format!("{name} {}", c.label).trim().to_owned();
         let started = std::time::Instant::now();
         let probed = http.probe(&c.url, &headers).await;
         debug!(
-            "{name} {}: probed in {:.1}s ({}): {}",
-            c.label,
+            "{shown}: probed in {:.1}s ({}): {}",
             started.elapsed().as_secs_f64(),
             if probed.is_ok() { "ok" } else { "failed" },
             c.url
         );
         match probed {
             Ok(p) if is_preview(p.duration, want.runtime) => errors.push(format!(
-                "{name} {}: only {:.0} min long, expected about {} (a preview?)",
-                c.label,
+                "{shown}: only {:.0} min long, expected about {} (a preview?)",
                 p.duration.unwrap_or(0.0) / 60.0,
                 want.runtime.unwrap_or(0)
             )),
             Ok(p) if want_size.is_none_or(|w| w == p.size) => {
-                debug!("{name} {}: {} bytes from {}", c.label, p.size, c.url);
+                debug!("{shown}: {} bytes from {}", p.size, c.url);
                 return Some(Opened {
                     url: c.url,
                     headers: c.headers,
                     probe: p,
-                    label: format!("{name} {}", c.label).trim().to_string(),
+                    label: shown,
                 });
             }
             Ok(p) => errors.push(format!(
-                "{name} {}: size changed ({} != {})",
-                c.label,
+                "{shown}: size changed ({} != {})",
                 p.size,
                 want_size.unwrap_or(0)
             )),
-            Err(e) => errors.push(format!("{name} {}: {e:#}", c.label)),
+            Err(e) => errors.push(format!("{shown}: {e:#}")),
         }
     }
     None

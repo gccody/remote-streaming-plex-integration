@@ -9,7 +9,8 @@ use tracing::{info, warn};
 
 use crate::config::PlexConfig;
 
-pub async fn scan(client: &reqwest::Client, cfg: &PlexConfig, mount: &Path) -> Result<()> {
+/// Returns how many libraries are being scanned.
+pub async fn scan(client: &reqwest::Client, cfg: &PlexConfig, mount: &Path) -> Result<usize> {
     // Without a token, Plex must list our network under "allowedNetworks".
     let token = cfg
         .token
@@ -72,5 +73,5 @@ pub async fn scan(client: &reqwest::Client, cfg: &PlexConfig, mount: &Path) -> R
             "no Plex library has a folder inside {mount}; add one for Movies and one for TV Shows"
         );
     }
-    Ok(())
+    Ok(scanned)
 }

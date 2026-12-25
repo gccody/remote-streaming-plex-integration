@@ -8,6 +8,14 @@ state_dir = "/data"
 allow_other = true          # the container runs as root, so no fuse.conf change is needed
 refresh_interval_secs = 21600
 
+# The media manager: requests, downloads, conversion and subtitles, with its
+# web UI on port 8688. Everything else is set there. docker-compose.yml binds
+# /library here and in Plex.
+[server]
+listen = "0.0.0.0:8688"
+library_dir = "/library"
+work_dir = "/library/.work"     # next to the library, so files are moved, not copied
+
 [cache]
 chunk_size_mb = 4
 max_memory_mb = 512
@@ -27,7 +35,8 @@ readahead_chunks = 2
 # api_key = "pick-a-long-random-string"   # or set PLEXSTREAM_API_KEY
 # complete_dir = "/mnt/plexstream/downloads"
 
-# Add your sources here; see plexstream.example.toml for every source type.
+# Optional: sites and folders whose titles are always mounted, requested or
+# not. See plexstream.example.toml for every type.
 # [[sources]]
 # type = "index"
 # name = "my-seedbox"
